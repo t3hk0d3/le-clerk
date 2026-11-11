@@ -199,8 +199,8 @@ pub async fn acquire(ctx: &Ctx, args: AcquireArgs) -> anyhow::Result<()> {
     caller::require_host(&caller)?;
     if args.wait && caller::is_agent(&caller) {
         return Err(UsageError(
-            "acquire --wait blocks the agent: acquire without it, then arm `clerk wait --follow` \
-             with the Monitor tool (or `clerk wait` in the background) to hear of the offer."
+            "acquire --wait blocks the agent: acquire without it. The clerk wakes you when your \
+             turn comes."
                 .to_owned(),
         )
         .into());

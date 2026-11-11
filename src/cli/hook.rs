@@ -1,4 +1,4 @@
-//! `clerk hook session-start|stop|pre-tool-use|session-end`: the Claude Code
+//! `clerk hook session-start|watch|pre-tool-use|session-end`: the Claude Code
 //! hooks of the Le Clerk plugin.
 //!
 //! - Each reads one JSON document (Claude Code's documented hook input,
@@ -18,16 +18,12 @@
 //! Per event:
 //! - session-start: only the report, and a brief after `/clear`, a compact
 //!   or a resume.
-//! - stop: a block decision telling the agent to start `clerk wait`, when
-//!   the session holds a live lease or a queued request, has no open wait,
-//!   and `stop_hook_active` is false.
 //! - watch: see `watch.rs`; the one hook that runs on in the background.
 //! - pre-tool-use (not inside a subagent, whose input has `agent_id`): the
 //!   session's pending notices that no hook has shown yet and that still
 //!   ask something of the agent, as `additionalContext` (at most
 //!   [`MAX_CONTEXT`] characters; the rest are counted and shown by a later
-//!   hook), then marked shown. They stay pending for `clerk wait`. It asks
-//!   for a wait only when the session has something that needs one.
+//!   hook), then marked shown. They stay pending for the watcher.
 //! - session-end: the session's leases and requests end now, when this
 //!   process is the session's host.
 
@@ -48,7 +44,8 @@ use serde_json::{Value, json};
 
 use super::caller;
 
-/// Claude Code's budget for session-start, stop and pre-tool-use hooks.
+/// Claude Code's budget for session-start and pre-tool-use hooks, and for
+/// the start of watch.
 pub(super) const BUDGET: Duration = Duration::from_secs(2);
 /// Claude Code's budget for session-end hooks.
 const END_BUDGET: Duration = Duration::from_millis(1500);
@@ -70,8 +67,6 @@ const SUMMARY_ROOM: usize = 120;
 pub enum Event {
     /// `SessionStart`.
     SessionStart,
-    /// `Stop`.
-    Stop,
     /// `Stop`, run in the background: wakes the session (see `watch.rs`).
     Watch,
     /// `PreToolUse`.
@@ -101,9 +96,6 @@ pub(super) struct HookInput {
     /// `SessionEnd`.
     #[serde(default)]
     reason: Option<String>,
-    /// `Stop`.
-    #[serde(default)]
-    stop_hook_active: bool,
     /// Set inside a subagent.
     #[serde(default)]
     agent_id: Option<String>,
@@ -200,7 +192,6 @@ impl Hook {
     async fn run(&self, event: Event) -> anyhow::Result<Option<Value>> {
         match event {
             Event::SessionStart => self.session_start().await,
-            Event::Stop => self.stop().await,
             // Handled in `main`.
             Event::Watch => Ok(None),
             Event::PreToolUse => self.pre_tool_use().await,
@@ -277,34 +268,8 @@ impl Hook {
             .client
             .call_within("list_my_leases", &caller, json!({}), self.left())
             .await?;
-        let brief = session
-            .call("session_brief", json!({}), self.left())
-            .await?;
-        let armed = brief["open_waits"].as_u64().unwrap_or(0) > 0;
         let released = started["released"].as_array().cloned().unwrap_or_default();
-        Ok(start_brief(&mine, armed, &released))
-    }
-
-    /// Block once while the session holds or waits for something without
-    /// an armed `clerk wait`.
-    async fn stop(&self) -> anyhow::Result<Option<Value>> {
-        if self.input.stop_hook_active {
-            return Ok(None);
-        }
-        let session = self.client().await?;
-        let brief = session
-            .call("session_brief", json!({}), self.left())
-            .await?;
-        let interruptible = count(&brief, "interruptible")?;
-        let requests = count(&brief, "requests")?;
-        let open_waits = count(&brief, "open_waits")?;
-        if interruptible + requests == 0 || open_waits > 0 {
-            return Ok(None);
-        }
-        Ok(Some(json!({
-            "decision": "block",
-            "reason": stop_reason(interruptible, requests),
-        })))
+        Ok(start_brief(&mine, &released))
     }
 
     /// Show the notices no hook has shown yet, and mark them shown.
@@ -321,7 +286,7 @@ impl Hook {
         let unshown = brief["unshown"]
             .as_array()
             .context("the brief has no unshown notices")?;
-        let Some((context, ids)) = notice_context(unshown, Hearing::of(&brief)?) else {
+        let Some((context, ids)) = notice_context(unshown) else {
             return Ok(None);
         };
         session
@@ -374,31 +339,6 @@ impl Session {
     }
 }
 
-/// A count field of a brief.
-fn count(brief: &Value, field: &str) -> anyhow::Result<u64> {
-    brief[field]
-        .as_u64()
-        .with_context(|| format!("the brief has no {field}"))
-}
-
-/// The Stop hook's reason: what is held, and the call to make.
-fn stop_reason(leases: u64, requests: u64) -> String {
-    let what = match (leases, requests) {
-        (0, r) => plural(r, "queued request"),
-        (l, 0) => plural(l, "interruptible lease"),
-        (l, r) => format!(
-            "{} and {}",
-            plural(l, "interruptible lease"),
-            plural(r, "queued request")
-        ),
-    };
-    format!(
-        "Release what you are done with; if you still need it, arm a wait. Le Clerk: this \
-         session has {what} but no clerk wait is armed, so offers and yield requests would go \
-         unanswered. {WAIT_HOW}"
-    )
-}
-
 /// The version in the plugin's manifest (`$CLAUDE_PLUGIN_ROOT`), when
 /// there is one.
 fn plugin_version() -> Option<String> {
@@ -417,10 +357,6 @@ fn version_warning(plugin: Option<&str>, binary: &str) -> Option<String> {
          user to update the plugin or the clerk binary so they match."
     ))
 }
-
-/// How an agent keeps a wait armed.
-const WAIT_HOW: &str = "Run `clerk wait` with the Bash tool's run_in_background (timeout \
-     7200000); it costs nothing while idle. When it completes, read its output and act on it.";
 
 /// One released lease as a brief line. The daemon sends
 /// `{lease_id, resource, unit, purpose}`; an older one sent the bare id.
@@ -441,10 +377,10 @@ fn released_line(lease: &Value) -> String {
 }
 
 /// The `SessionStart` brief for a session that holds `mine` (the
-/// `list_my_leases` answer), with a wait `armed` or not, after its process's
-/// previous session `released` these leases. `None` when there is nothing
+/// `list_my_leases` answer), after its process's previous session
+/// `released` these leases. `None` when there is nothing
 /// to say.
-fn start_brief(mine: &Value, armed: bool, released: &[Value]) -> Option<String> {
+fn start_brief(mine: &Value, released: &[Value]) -> Option<String> {
     let leases = mine["leases"].as_array().map_or(&[][..], Vec::as_slice);
     let requests = mine["requests"].as_array().map_or(&[][..], Vec::as_slice);
     if leases.is_empty() && requests.is_empty() && released.is_empty() {
@@ -481,16 +417,14 @@ fn start_brief(mine: &Value, armed: bool, released: &[Value]) -> Option<String> 
     if leases.is_empty() && requests.is_empty() {
         return Some(text.trim_end().to_owned());
     }
-    let needs_wait = !requests.is_empty()
+    let wakes = !requests.is_empty()
         || leases
             .iter()
             .any(|l| l["interruptible"] == Value::Bool(true));
-    if armed {
-        text.push_str("- A clerk wait is armed; act on its notices as they arrive.");
-    } else if needs_wait {
-        let _ = write!(text, "- No clerk wait is armed. {WAIT_HOW}");
+    if wakes {
+        let _ = write!(text, "- {}", super::wait::WOKEN);
     }
-    Some(text)
+    Some(text.trim_end().to_owned())
 }
 
 fn plural(n: u64, what: &str) -> String {
@@ -501,36 +435,10 @@ fn plural(n: u64, what: &str) -> String {
     }
 }
 
-/// How the session hears of its notices, which is what the context says
-/// about a wait.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Hearing {
-    /// A clerk wait is armed.
-    Armed,
-    /// No wait is armed, and the session has something that needs one: a
-    /// queued request or an interruptible lease.
-    NeedsWait,
-    /// No wait is armed and none is needed (a plain holder): only the hooks.
-    Hooks,
-}
-
-impl Hearing {
-    /// How a session with this `brief` hears of its notices.
-    fn of(brief: &Value) -> anyhow::Result<Self> {
-        Ok(if count(brief, "open_waits")? > 0 {
-            Self::Armed
-        } else if count(brief, "requests")? + count(brief, "interruptible")? > 0 {
-            Self::NeedsWait
-        } else {
-            Self::Hooks
-        })
-    }
-}
-
 /// The `additionalContext` for `notices` and the ids it shows; `None`
 /// without notices. At most [`MAX_CONTEXT`] characters: notices that do
 /// not fit are counted, not shown (a later hook shows them).
-fn notice_context(notices: &[Value], hearing: Hearing) -> Option<(String, Vec<String>)> {
+fn notice_context(notices: &[Value]) -> Option<(String, Vec<String>)> {
     // A notice without an id cannot be marked shown: it is left out.
     let notices: Vec<(&str, &Value)> = notices
         .iter()
@@ -539,15 +447,8 @@ fn notice_context(notices: &[Value], hearing: Hearing) -> Option<(String, Vec<St
     if notices.is_empty() {
         return None;
     }
-    let about_waits = match hearing {
-        Hearing::Armed => "; your armed clerk wait also reports them",
-        Hearing::NeedsWait => {
-            "; no clerk wait is armed: arm a clerk wait (see the clerk skill) so notices reach you"
-        }
-        Hearing::Hooks => "",
-    };
     let mut context = format!(
-        "Le Clerk: {} for this session. Act on them{about_waits}.\n",
+        "Le Clerk: {} for this session. Act on them.\n",
         plural(notices.len() as u64, "pending notice")
     );
     let mut ids = Vec::new();
@@ -566,10 +467,7 @@ fn notice_context(notices: &[Value], hearing: Hearing) -> Option<(String, Vec<St
     let rest = notices.len() - ids.len();
     if rest > 0 {
         // Writing to a String cannot fail.
-        let later = match hearing {
-            Hearing::Armed | Hearing::NeedsWait => "the clerk wait reports them",
-            Hearing::Hooks => "the next tool call shows them",
-        };
+        let later = "the next tool call shows them";
         let _ = writeln!(
             context,
             "…and {} not shown here; {later}.",
@@ -615,37 +513,20 @@ mod tests {
 
     #[test]
     fn context_is_none_without_notices() {
-        assert!(notice_context(&[], Hearing::Armed).is_none());
+        assert!(notice_context(&[]).is_none());
     }
 
     #[test]
     fn context_lists_each_notice_with_its_id_and_action() {
-        let (context, ids) = notice_context(&[notice("N1", "Claim it.")], Hearing::Armed).unwrap();
+        let (context, ids) = notice_context(&[notice("N1", "Claim it.")]).unwrap();
         assert_eq!(ids, vec!["N1".to_owned()]);
         assert!(context.contains("[N1] offered (board/u1, lease L1): Claim it."));
-        assert!(context.contains("clerk wait"));
-    }
-
-    #[test]
-    fn context_says_the_armed_wait_reports_them_when_one_is_armed() {
-        let (context, _) = notice_context(&[notice("N1", "Claim it.")], Hearing::Armed).unwrap();
-        assert!(
-            context.contains("your armed clerk wait also reports"),
-            "{context}"
-        );
-    }
-
-    #[test]
-    fn context_tells_the_agent_to_arm_a_wait_when_one_is_needed_and_none_is_armed() {
-        let (context, _) =
-            notice_context(&[notice("N1", "Claim it.")], Hearing::NeedsWait).unwrap();
-        assert!(context.contains("arm a clerk wait"), "{context}");
-        assert!(!context.contains("your armed"), "{context}");
+        assert!(!context.contains("clerk wait"), "{context}");
     }
 
     #[test]
     fn context_asks_for_no_wait_when_none_is_needed() {
-        let (context, _) = notice_context(&[notice("N1", "Extend it.")], Hearing::Hooks).unwrap();
+        let (context, _) = notice_context(&[notice("N1", "Extend it.")]).unwrap();
         assert!(context.contains("Act on them."), "{context}");
         assert!(!context.contains("clerk wait"), "{context}");
     }
@@ -654,7 +535,7 @@ mod tests {
     fn context_says_a_later_hook_shows_the_rest_when_no_wait_is_needed() {
         let action = "x".repeat(900);
         let notices: Vec<Value> = (0..50).map(|i| notice(&format!("N{i}"), &action)).collect();
-        let (context, _) = notice_context(&notices, Hearing::Hooks).unwrap();
+        let (context, _) = notice_context(&notices).unwrap();
         assert!(
             context.contains("the next tool call shows them"),
             "{context}"
@@ -666,7 +547,7 @@ mod tests {
     fn context_stays_within_the_cap_and_counts_the_rest() {
         let action = "x".repeat(900);
         let notices: Vec<Value> = (0..50).map(|i| notice(&format!("N{i}"), &action)).collect();
-        let (context, ids) = notice_context(&notices, Hearing::Armed).unwrap();
+        let (context, ids) = notice_context(&notices).unwrap();
         assert!(context.chars().count() <= MAX_CONTEXT);
         assert!(ids.len() < 50 && !ids.is_empty());
         assert!(context.contains(&format!("{} more notices", 50 - ids.len())));
@@ -676,29 +557,11 @@ mod tests {
     fn context_leaves_out_notices_without_an_id() {
         let mut no_id = notice("N0", "Lost.");
         no_id.as_object_mut().unwrap().remove("id");
-        assert!(notice_context(std::slice::from_ref(&no_id), Hearing::Armed).is_none());
-        let (context, ids) =
-            notice_context(&[no_id, notice("N1", "Claim it.")], Hearing::Armed).unwrap();
+        assert!(notice_context(std::slice::from_ref(&no_id)).is_none());
+        let (context, ids) = notice_context(&[no_id, notice("N1", "Claim it.")]).unwrap();
         assert_eq!(ids, vec!["N1".to_owned()]);
         assert!(context.contains("1 pending notice "), "{context}");
         assert!(!context.contains("more notice"), "{context}");
-    }
-
-    #[test]
-    fn stop_reason_names_the_wait_and_what_is_held() {
-        let reason = stop_reason(1, 2);
-        assert!(reason.contains("1 interruptible lease and 2 queued requests"));
-        assert!(reason.contains("run_in_background"));
-    }
-
-    #[test]
-    fn stop_reason_starts_with_releasing_what_is_done() {
-        assert!(
-            stop_reason(1, 0)
-                .starts_with("Release what you are done with; if you still need it, arm a wait"),
-            "{}",
-            stop_reason(1, 0)
-        );
     }
 
     #[test]
@@ -726,7 +589,7 @@ mod tests {
     #[test]
     fn start_brief_is_none_with_nothing_to_say() {
         assert_eq!(
-            start_brief(&json!({"leases": [], "requests": []}), false, &[]),
+            start_brief(&json!({"leases": [], "requests": []}), &[]),
             None
         );
     }

@@ -45,6 +45,10 @@ pub const ARM_AGAIN: &str = "While you are queued or hold an interruptible lease
      `clerk wait` running with the Bash tool's run_in_background (timeout 7200000); it costs \
      nothing while idle. When it completes, read its output and act on it.";
 
+/// What an agent is told instead of arming a wait: `clerk hook watch` does
+/// it for them.
+pub const WOKEN: &str = "The clerk wakes you when it needs you; carry on or end your turn.";
+
 /// Why a wait ends when its Claude Code process has exited.
 const HOST_GONE: &str = "Claude Code process running this session has exited";
 

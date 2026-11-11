@@ -28,9 +28,8 @@ const END_BUDGET: Duration = Duration::from_millis(1500);
 /// The variable Claude Code sets for hook commands.
 const CLAUDE_PID: &str = "CLAUDE_PID";
 /// Every hook event, with its budget.
-const EVENTS: [(&str, Duration); 5] = [
+const EVENTS: [(&str, Duration); 4] = [
     ("session-start", BUDGET),
-    ("stop", BUDGET),
     ("watch", BUDGET),
     ("pre-tool-use", BUDGET),
     ("session-end", END_BUDGET),
@@ -343,7 +342,7 @@ mod cli {
         mod any_session_rpc {
             use super::*;
 
-            const REPORTING: [&str; 3] = ["pre-tool-use", "stop", "session-start"];
+            const REPORTING: [&str; 2] = ["pre-tool-use", "session-start"];
 
             mod on_a_session_whose_process_was_listed_under_the_pre_clear_session {
                 use super::*;
@@ -487,6 +486,24 @@ mod cli {
                 }
             }
 
+            mod on_resume_while_queued {
+                use super::*;
+
+                #[test]
+                fn the_brief_says_the_clerk_wakes_the_agent_and_asks_for_no_wait() {
+                    let env = Env::new();
+                    seed(&env);
+                    let (holder, old) = (Host::spawn(), Host::spawn());
+                    holds(&env, "s1", &holder);
+                    let (body, code) =
+                        agent(&env, "s2", &old, &["acquire", "board", "--for", "9m"]);
+                    assert_eq!(code, Some(6), "{body}");
+                    let context = context_of(&start(&env, "s2", "resume", &old));
+                    assert!(context.contains("wakes you"), "{context}");
+                    assert!(!context.contains("run_in_background"), "{context}");
+                }
+            }
+
             mod on_startup_or_holding_nothing {
                 use super::*;
 
@@ -504,22 +521,8 @@ mod cli {
         mod stop {
             use super::*;
 
-            fn stop(env: &Env, session: &str, host: &Host, active: bool) -> Output {
-                let doc = input("stop", session, &json!({ "stop_hook_active": active }));
-                run_hook(env.home(), "stop", &doc, Some(host.pid())).0
-            }
-
             #[test]
-            fn on_a_plain_lease_with_no_wait_prints_nothing() {
-                let env = Env::new();
-                seed(&env);
-                let host = Host::spawn();
-                holds(&env, "s1", &host);
-                assert_eq!(stop(&env, "s1", &host, false).stdout, b"");
-            }
-
-            #[test]
-            fn on_an_interruptible_lease_with_no_wait_blocks_naming_the_wait() {
+            fn no_longer_exists_and_exits_0_silently() {
                 let env = Env::new();
                 seed(&env);
                 let host = Host::spawn();
@@ -530,23 +533,10 @@ mod cli {
                     &["acquire", "board", "--for", "10m", "--interruptible"],
                 );
                 assert_eq!(code, Some(0), "{body}");
-                let out = stop(&env, "s1", &host, false);
-                let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-                assert_eq!(v["decision"], "block", "{v}");
-                assert!(
-                    v["reason"].as_str().unwrap().contains("run_in_background"),
-                    "{v}"
-                );
-            }
-
-            #[test]
-            fn on_stop_hook_active_or_holding_nothing_prints_nothing() {
-                let env = Env::new();
-                seed(&env);
-                let host = Host::spawn();
-                assert_eq!(stop(&env, "s1", &host, false).stdout, b"");
-                holds(&env, "s1", &host);
-                assert_eq!(stop(&env, "s1", &host, true).stdout, b"");
+                let (out, took) =
+                    run_hook(env.home(), "stop", &typical("stop", "s1"), Some(host.pid()));
+                assert_silent_within(&out, took, BUDGET, "stop");
+                assert!(out.stderr.is_empty(), "{out:?}");
             }
         }
 
@@ -608,7 +598,7 @@ mod cli {
                 use super::*;
 
                 #[test]
-                fn asks_for_a_wait() {
+                fn does_not_ask_for_a_wait() {
                     let env = Env::new();
                     let (host, other) = (Host::spawn(), Host::spawn());
                     overridden(&env, &host, &other);
@@ -620,7 +610,7 @@ mod cli {
                     let (body, code) = agent(&env, "s1", &host, &["acquire", "rig", "--for", "9m"]);
                     assert_eq!(code, Some(6), "{body}");
                     let context = context_of(&pre_tool_use(&env, "s1", &host));
-                    assert!(context.contains("arm a clerk wait"), "{context}");
+                    assert!(!context.contains("clerk wait"), "{context}");
                 }
             }
         }

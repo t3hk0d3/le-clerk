@@ -4391,7 +4391,7 @@ mod cli {
             }
 
             #[test]
-            fn on_queued_exits_6_and_next_names_the_wait() {
+            fn on_queued_exits_6_and_next_says_the_clerk_wakes_the_agent() {
                 let env = Env::new();
                 seed(&env, "board", "k1");
                 hold(&env, "x");
@@ -4404,7 +4404,7 @@ mod cli {
                 assert_eq!(out.status.code(), Some(6), "{out:?}");
                 let body: Value = serde_json::from_slice(&out.stdout).unwrap();
                 assert!(
-                    body["next"].as_str().unwrap().contains("run_in_background"),
+                    body["next"].as_str().unwrap().contains("wakes you"),
                     "{body}"
                 );
             }
@@ -4437,7 +4437,7 @@ mod cli {
             }
 
             #[test]
-            fn with_wait_is_refused_pointing_to_clerk_wait() {
+            fn with_wait_is_refused_saying_the_clerk_wakes_the_agent() {
                 let env = Env::new();
                 seed(&env, "board", "k1");
                 let dir = env.dir("alpha");
@@ -4447,7 +4447,7 @@ mod cli {
                     2,
                 );
                 assert!(
-                    error["message"].as_str().unwrap().contains("clerk wait"),
+                    error["message"].as_str().unwrap().contains("wakes you"),
                     "{error}"
                 );
             }
@@ -5262,7 +5262,7 @@ mod cli {
         }
 
         #[test]
-        fn queued_is_markdown_and_next_names_the_wait() {
+        fn queued_is_markdown_and_next_says_the_clerk_wakes_the_agent() {
             let env = Env::new();
             seed(&env, "board", "k1");
             hold(&env, "x");
@@ -5274,7 +5274,7 @@ mod cli {
             assert_eq!(code, Some(6), "{text}");
             assert!(text.starts_with("## Queued: board\n"), "{text}");
             assert!(text.contains("- request_id: req_"), "{text}");
-            assert!(text.contains("run_in_background"), "{text}");
+            assert!(text.contains("wakes you"), "{text}");
         }
 
         #[test]
@@ -5641,11 +5641,14 @@ mod cli {
             use super::*;
 
             #[test]
-            fn says_no_clerk_wait_is_running() {
+            fn says_the_clerk_starts_watching_when_the_turn_ends() {
                 let env = Env::new();
                 let dir = env.dir("alpha");
                 let (text, _) = md(&env, &dir, &["leases", "--mine"]);
-                assert!(text.contains("no clerk wait is running"), "{text}");
+                assert!(
+                    text.contains("the clerk starts watching when this turn ends"),
+                    "{text}"
+                );
                 assert!(!text.contains("armed"), "{text}");
             }
 
@@ -5658,7 +5661,7 @@ mod cli {
                 assert!(
                     body["summary"]
                         .to_string()
-                        .contains("no clerk wait is running"),
+                        .contains("the clerk starts watching when this turn ends"),
                     "{body}"
                 );
             }

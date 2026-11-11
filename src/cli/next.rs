@@ -7,7 +7,7 @@ use leclerk::health::PATH_MISSING;
 use serde_json::{Value, json};
 
 use super::views::dirty_explanation;
-use super::wait::ARM_AGAIN;
+use super::wait::WOKEN;
 
 /// The next step when nothing more specific applies.
 const WHERE_YOU_STAND: &str = "Run `clerk leases --mine` to see where you stand.";
@@ -140,7 +140,7 @@ fn queued(v: &Value) -> (Vec<String>, String) {
     (
         summary,
         format!(
-            "The unit is not yours yet: arm a wait to be told when it is. {ARM_AGAIN} \
+            "The unit is not yours yet. {WOKEN} \
          `clerk cancel {}` drops the request.{}",
             s(v, "request_id"),
             unhealthy_hint(v)
@@ -272,7 +272,7 @@ fn granted_summary(v: &Value, lease: &str) -> Vec<String> {
 fn granted(v: &Value, lease: &str) -> (Vec<String>, String) {
     let summary = granted_summary(v, lease);
     let wait = if v["interruptible"] == true {
-        format!(" {ARM_AGAIN}")
+        format!(" {WOKEN}")
     } else {
         String::new()
     };
@@ -346,17 +346,15 @@ fn leases(v: &Value) -> (Vec<String>, String) {
             v["leases"].as_array().map_or(0, Vec::len),
             v["requests"].as_array().map_or(0, Vec::len),
             if v["armed"] == true {
-                "a clerk wait is running"
+                "the clerk is watching for you"
             } else {
-                "no clerk wait is running"
+                "the clerk starts watching when this turn ends"
             }
         )],
         after_lease_actions(
             v,
-            if v["armed"] == true {
-                "Act on the notices as they arrive.".to_owned()
-            } else if needs_wait(v) {
-                ARM_AGAIN.to_owned()
+            if needs_wait(v) {
+                WOKEN.to_owned()
             } else {
                 "No wait is needed for plain leases; release them when you are done.".to_owned()
             },
@@ -522,13 +520,11 @@ pub fn note(command: &str, v: &Value) -> (Vec<String>, String) {
             vec![format!(
                 "Lease {lease} has ended with its cleanup confirmed; the unit is free for others."
             )],
-            "Nothing more for this lease (no `clerk confirm` needed). If you hold or wait for \
-             nothing else, you may stop your clerk wait."
-                .to_owned(),
+            "Nothing more for this lease (no `clerk confirm` needed).".to_owned(),
         ),
         "confirm" => (
             vec![format!("Lease {lease} is {}.", s(v, "state"))],
-            format!("Wait for your unit to come back (the wait tells you). {ARM_AGAIN}"),
+            format!("Your unit comes back when the borrower is done. {WOKEN}"),
         ),
         "extend" if v["state"] == "cleaning" => (
             vec![format!(
@@ -550,7 +546,7 @@ pub fn note(command: &str, v: &Value) -> (Vec<String>, String) {
                     "not "
                 }
             )],
-            format!("Keep a wait armed to hear of yield requests. {ARM_AGAIN}"),
+            WOKEN.to_owned(),
         ),
         "yield" => (
             vec![format!("You refused to yield lease {lease}.")],
@@ -663,14 +659,22 @@ mod tests {
     }
 
     #[test]
-    fn an_interruptible_grant_asks_for_a_background_wait() {
+    fn an_interruptible_grant_says_the_clerk_wakes_the_agent() {
         let mut v = json!({"outcome": "granted", "lease_id": "L1", "resource": "r", "unit": "u",
                            "interruptible": true});
         annotate("acquire", &mut v);
-        assert!(
-            v["next"].as_str().unwrap().contains("run_in_background"),
-            "{v}"
-        );
+        let next = v["next"].as_str().unwrap();
+        assert!(next.contains("wakes you"), "{v}");
+        assert!(!next.contains("run_in_background"), "{v}");
+    }
+
+    #[test]
+    fn a_queued_acquire_says_to_carry_on_and_asks_for_no_wait() {
+        let mut v = json!({"outcome": "queued", "request_id": "R1", "resource": "r"});
+        annotate("acquire", &mut v);
+        let next = v["next"].as_str().unwrap();
+        assert!(next.contains("carry on or end your turn"), "{v}");
+        assert!(!next.contains("clerk wait"), "{v}");
     }
 
     #[test]
@@ -778,18 +782,18 @@ mod tests {
     }
 
     #[test]
-    fn leases_says_whether_a_clerk_wait_is_running() {
+    fn leases_says_whether_the_clerk_is_watching() {
         let (summary, _) = note(
             "leases",
             &json!({"leases": [], "requests": [], "armed": true}),
         );
         assert!(
-            summary[0].contains("a clerk wait is running"),
+            summary[0].contains("the clerk is watching for you"),
             "{summary:?}"
         );
         let (summary, _) = note("leases", &mine(&json!([])));
         assert!(
-            summary[0].contains("no clerk wait is running"),
+            summary[0].contains("the clerk starts watching when this turn ends"),
             "{summary:?}"
         );
         assert!(!summary[0].contains("armed"), "{summary:?}");

@@ -43,7 +43,7 @@ pub fn render(command: &str, value: &Value, now_ms: i64) -> String {
             let mut shown = value.clone();
             super::next::hide_ended_times(&mut shown);
             if command == "leases" {
-                // Said in the summary ("a clerk wait is running").
+                // Said in the summary ("the clerk is watching for you").
                 if let Some(m) = shown.as_object_mut() {
                     m.remove("armed");
                 }
@@ -680,7 +680,7 @@ mod tests {
         let v = json!({"leases": [], "requests": [], "armed": false});
         let md = render("leases", &v, NOW);
         assert!(!md.contains("armed"), "{md}");
-        assert!(md.contains("no clerk wait is running"), "{md}");
+        assert!(md.contains("the clerk starts watching"), "{md}");
     }
 
     #[test]
