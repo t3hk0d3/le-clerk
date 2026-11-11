@@ -1,5 +1,5 @@
 {
-  "description": "Le Clerk: report the session's Claude Code process, brief new conversations on what they hold, remind to arm clerk wait, show pending notices, release on session end. Every hook fails open.",
+  "description": "Le Clerk: report the session's Claude Code process, brief new conversations on what they hold, wake an idle session when something needs it, show pending notices, release on session end. Every hook fails open.",
   "hooks": {
     "SessionStart": [
       {
@@ -11,7 +11,7 @@
     "Stop": [
       {
         "hooks": [
-          { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/clerk-hook.sh\" stop", "timeout": 3 }
+          { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/clerk-hook.sh\" watch", "asyncRewake": true, "timeout": 2147483 }
         ]
       }
     ],

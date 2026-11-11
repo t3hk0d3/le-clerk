@@ -5,10 +5,10 @@ the `clerk` command from their Bash tool; there is no MCP server. The plugin
 brings:
 
 - one skill, `clerk`: how to find, lease, hold and hand back shared things,
-  keep a wait armed for notices, and register new resources (its
+  act on notices, and register new resources (its
   `SKILL.md` is short and points to `leasing.md` and `registering.md`);
 - four hooks that report the session's Claude Code process to the clerk,
-  brief new conversations, remind agents to arm a wait and show pending
+  brief new conversations, wake idle sessions and show pending
   notices (see [What the hooks do](#what-the-hooks-do)).
 
 The plugin lives in `integrations/claude-code/`; the repository root is also
@@ -109,13 +109,14 @@ Claude Code's hook input from stdin, ask the daemon about the session, and
 **fail open**: if the daemon isn't running, is slow or answers with an error,
 the hook exits 0 with no output and the agent carries on. They never start
 the daemon. Clerk keeps each hook under 2 s (1.5 s for SessionEnd, Claude
-Code's limit); `hooks.json` allows 3 s (1.5 s for SessionEnd).
+Code's limit); `hooks.json` allows 3 s (1.5 s for SessionEnd). The `Stop`
+hook is the exception: it runs on in the background, for up to 24.8 days.
 
 | Event | What it does |
 |-------|--------------|
-| `SessionStart` | Reports the Claude Code process now running the session (which leaves the process's previous session, e.g. on `/clear`). For `clear`, `compact` and `resume`, adds a brief to the context: what the session holds or waits for, whether a wait is armed, and what the previous conversation released. |
-| `Stop` | When the session has a queued request or an interruptible lease but no `clerk wait` is armed, blocks the end of the turn once with a reminder to start one. |
-| `PreToolUse` | Before a tool call, adds notices no hook has shown yet (offers, expiry warnings, yield requests, cleanup windows) to the agent's context, leaving out those out of date or needing no action. It asks for a `clerk wait` only when the session has a queued request or an interruptible lease. Skipped inside subagents. |
+| `SessionStart` | Reports the Claude Code process now running the session (which leaves the process's previous session, e.g. on `/clear`). For `clear`, `compact` and `resume`, adds a brief to the context: what the session holds or waits for, and what the previous conversation released. |
+| `Stop` | `clerk hook watch`, with `asyncRewake`: while the session holds or waits for anything, it watches in the background, claims offers, and wakes the idle session when a notice needs it. An expiry warning wakes it only if someone is waiting for the unit. One watcher runs per session. |
+| `PreToolUse` | Before a tool call, adds notices no hook has shown yet (offers, expiry warnings, yield requests, cleanup windows) to the agent's context, leaving out those out of date or needing no action. Skipped inside subagents. |
 | `SessionEnd` | Releases the session's leases and queued requests at once (`/clear`, quitting, `/resume` of another conversation), when this process runs the session. |
 
 ### Sessions and leases
@@ -129,19 +130,15 @@ Code's limit); `hooks.json` allows 3 s (1.5 s for SessionEnd).
 - A crash or `kill -9` runs no hook: the session's leases are kept for
   `reconnect_grace` (60 s), so `claude --continue` or `--resume` in that time
   keeps them. After a normal quit, `--continue` starts with nothing held.
-- An idle agent is reached through `clerk wait`, run in the background: it
-  costs nothing while idle, and Claude Code wakes the agent when it
-  completes. It claims offers for the agent and ends when the session's
-  process exits or moves to another session. Only one wait per session.
-  Agents need one only while queued or holding an interruptible lease; a
-  plain lease needs none. (`clerk wait --follow` suits Claude Code's Monitor
-  tool, but a Monitor watch expires every 30 minutes and each expiry wakes
-  the agent and re-reads its whole conversation, so the skill doesn't use
-  it.)
+- An idle agent is reached by the `Stop` hook, so agents run nothing to
+  hear from the clerk. It costs nothing while idle, and ends when the
+  session's process exits or moves to another session. Each wake re-reads
+  the conversation, so it wakes only for what needs the agent. (`clerk wait`
+  remains for scripts and tools without the plugin.)
 - **Daemon restarts are ridden out.** `clerk daemon restart` tells the
   clients waiting on the daemon that it is restarting; they reconnect to the
   new daemon (starting one themselves if it is not back within a few
-  seconds) and carry on, so agents' waits, `acquire --wait` and the live
+  seconds) and carry on, so watchers, waits, `acquire --wait` and the live
   view keep going. `clerk daemon stop` tells them it stopped: an agent's
   wait ends cleanly saying so (a stopped daemon leaves a `stopped` marker, so
   waits do not restart it; any other `clerk` command does). A crashed daemon
@@ -181,6 +178,14 @@ last line `Next: …`. Errors print `## Error: <code>` and a message ending
 with the next step, on stdout. `--json` or `CLERK_AGENT_FORMAT=json` prints
 the JSON instead (with `summary` and `next`). The format is described in
 `docs/cli-output.md`, "Agent sessions".
+
+## Known issues
+
+- **`claude -p` that ends while holding a lease blocks.** Claude Code does
+  not background `asyncRewake` hooks in `-p`, so the `Stop` hook runs in the
+  foreground: the run stays open until a notice arrives or the hook times
+  out (up to 24.8 days). A run holding nothing ends at once. Release
+  every lease before the run ends; the skill tells agents to.
 
 ## Problems
 

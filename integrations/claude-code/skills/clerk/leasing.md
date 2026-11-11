@@ -20,7 +20,7 @@ with a `Next:` line; follow it.
   unit in between), and never use `--skip-checks` to get past a check that
   says something is wrong. It never takes a unit from a lease holder, and
   it is audited.
-- `clerk claim <lease>` claims an offer by hand (the wait normally does).
+- `clerk claim <lease>` claims an offer by hand (the clerk normally does).
 - Exit 6 means queued, not failed. Asking again for the same target
   returns your existing request instead of a second one; `clerk cancel` it
   first to change it.
@@ -34,7 +34,7 @@ Each notice says what happened, which lease or unit, the other party's
 purpose, the deadline, and the expected action. The kind is printed after
 `## Notice:`.
 
-- `offered`: your turn. The wait claims it and its output carries the lease;
+- `offered`: your turn. The clerk claims it and its notice carries the lease;
   read its usage with `clerk leases --mine` before you touch the unit.
 - `queue_dropped`: your request is gone (your offer lapsed, the resource was
   removed, or the holder went away). Acquire again if you still need it.
@@ -76,12 +76,10 @@ cleanup (or abandoned the unit). Check the unit's state before you use it.
 - Your leases belong to this conversation. `/clear` or quitting releases
   them; `claude --continue` or `--resume` within a minute of a crash keeps
   them.
-- **Subagents** share your leases. A subagent should not arm its own wait;
-  the main conversation keeps the one wait.
-- **Headless `claude -p`:** the run ends when you finish, so nothing can
-  wake you later. Before you finish release every lease you hold and cancel
-  requests you no longer need (`clerk leases --mine` lists them); the Stop
-  hook says the same. Arm a wait only while you keep working.
+- **Subagents** share your leases.
+- **Headless `claude -p`:** before you finish, release every lease you hold
+  and cancel requests you no longer need (`clerk leases --mine` lists them).
+  A run that ends still holding something blocks until a notice arrives.
 
 ## Example
 

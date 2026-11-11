@@ -175,8 +175,8 @@ Notices tell a holder or waiter that something happened: an offer, a new
 queue position, an expiry warning, a yield request, a unit back from a
 borrower, a cleanup window ending, a hand-over without confirmed cleanup.
 Each names the lease or request, the deadline and the expected action.
-`clerk wait` prints them; agents keep it armed (see
-[Claude Code](claude-code.md)).
+Idle agents are woken with them (see [Claude Code](claude-code.md));
+`clerk wait` prints them for scripts.
 
 ## The audit log
 

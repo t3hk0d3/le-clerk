@@ -32,32 +32,21 @@ only place leases are taken, queued, yielded and returned.
    owner): check it first.
 4. **Queued** (exit 6): not a failure; **never acquire again** (a repeat
    returns the same request). The result gives your position and request id;
-   the wait (below) claims the offer for you when your turn comes. An offer
-   arrives already claimed: run `clerk leases --mine` and read its usage
-   before you touch the unit.
-5. **Queued or interruptible:** keep a wait running (below).
-6. **Done:** clean up as the usage says, then `clerk release <lease>`.
+   the clerk claims the offer for you and wakes you when your turn comes, so
+   carry on or end your turn. An offer arrives already claimed: run
+   `clerk leases --mine` and read its usage before you touch the unit.
+5. **Done:** clean up as the usage says, then `clerk release <lease>`.
 
-## When you need a wait
+## How the clerk reaches you
 
-A wait is how the clerk reaches you while you are idle. You need one **only
-while you are queued or hold an `--interruptible` lease**. A plain lease needs
-none: do not start or restart a wait just because you hold something.
+You run nothing to hear from the clerk. While you hold or are queued for
+something, the clerk wakes you when it needs you, even if your turn has
+ended. The notice arrives as hook feedback that starts `Le Clerk notice (not
+an error):`, with `## Notice: <kind>` blocks and, for an offer, the lease you
+now hold (claimed for you). Act on it.
 
-Run `clerk wait` with the Bash tool's `run_in_background` (`timeout` 7200000),
-then get on with your work or end your turn. It costs nothing while idle.
-When it completes, read its output file: it holds `## Notice: <kind>` blocks
-and, for an offer, the lease you now hold (claimed for you). Act on them, and
-start it again only if you are still queued or interruptible.
-
-- A second wait exits at once ("already armed"): one is enough.
-  `clerk leases --mine` shows what you hold, your queue positions and whether
-  a wait is armed.
-- **Subagents never arm a wait**; the main conversation keeps the one.
-- **Stop a wait** you no longer need by ending its background task
-  (TaskStop); it also ends on its own at its timeout.
-- A wait that says this process runs another session is the normal end
-  after `/clear`: it was the old session's. Do nothing about it.
+- An expiry warning wakes you only when someone is waiting for the unit.
+- `clerk leases --mine` shows what you hold and your queue positions.
 - An error `session_not_hosted`: **tell the user** (the hooks are not
   reaching the clerk); do not work around it.
 

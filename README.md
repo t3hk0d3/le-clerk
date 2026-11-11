@@ -62,8 +62,8 @@ the board, and the agent carries on. No polling, no messages between agents.
   unit's path or address, its description, and your own usage notes, with
   `{unit.path}`-style placeholders filled in.
 - **Agents are woken, not polled.** Notices (your turn, expiry soon, please
-  yield, your board is back) reach an idle Claude Code session through a
-  background `clerk wait`, which costs nothing until something happens.
+  yield, your board is back) wake an idle Claude Code session through a
+  background hook, which costs nothing until something happens.
 - **Crashes don't leak boards.** A lease lives as long as the Claude Code
   process holding it. Kill the session and the board is free a minute
   later; `claude --continue` within that minute keeps it; `/clear` releases

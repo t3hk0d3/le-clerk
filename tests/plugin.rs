@@ -40,7 +40,9 @@ const MCP_TOOLS: [&str; 6] = [
 /// `timeout` (seconds) it may set.
 const HOOKS: [(&str, &str, f64); 4] = [
     ("SessionStart", "session-start", 5.0),
-    ("Stop", "stop", 5.0),
+    // The watcher runs for as long as the session idles: this is the
+    // largest timeout that fits Claude Code's 32-bit millisecond timer.
+    ("Stop", "watch", 2_147_483.0),
     ("PreToolUse", "pre-tool-use", 5.0),
     // Claude Code gives SessionEnd hooks 1.5 s in total; a longer timeout
     // would raise that budget, which the hook must not rely on.
@@ -266,20 +268,24 @@ mod plugin {
             }
         }
 
-        /// A Monitor watch expires every 30 minutes and wakes the agent for
-        /// nothing; a background wait costs nothing while idle.
+        /// The `Stop` watch wakes the agent: it must not start waits.
         #[test]
-        fn teaches_a_background_wait_only_when_queued_or_interruptible() {
-            let text = skill_file("SKILL.md");
-            for needle in ["run_in_background", "clerk wait", "queued", "interruptible"] {
-                assert!(text.contains(needle), "SKILL.md mentions {needle}");
-            }
+        fn says_waking_is_automatic_and_asks_for_no_wait() {
+            assert!(skill_file("SKILL.md").contains("wakes you"));
             for file in SKILL_FILES {
-                assert!(
-                    !skill_file(file).contains("Monitor"),
-                    "{file} recommends Monitor"
-                );
+                let text = skill_file(file);
+                for needle in ["run_in_background", "Monitor", "clerk wait"] {
+                    assert!(!text.contains(needle), "{file} mentions {needle}");
+                }
             }
+        }
+
+        /// `claude -p` runs the watch as a blocking hook.
+        #[test]
+        fn says_to_release_before_a_headless_run_ends() {
+            let text = skill_file("leasing.md");
+            assert!(text.contains("claude -p"), "{text}");
+            assert!(text.contains("release every lease"), "{text}");
         }
 
         /// An offer arrives claimed; the follow event carries no usage, so
@@ -471,6 +477,21 @@ mod plugin {
         }
 
         #[test]
+        fn the_stop_hook_is_the_background_watch() {
+            let hooks = hooks();
+            let stop = &hooks["hooks"]["Stop"];
+            let all: Vec<&Value> = stop
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|m| m["hooks"].as_array().unwrap())
+                .collect();
+            assert_eq!(all.len(), 1, "{stop}");
+            assert_eq!(all[0]["asyncRewake"], true, "{stop}");
+            assert_eq!(all[0]["timeout"], 2_147_483, "{stop}");
+        }
+
+        #[test]
         fn timeouts_stay_within_each_events_budget() {
             for (event, _, max) in HOOKS {
                 for g in hook_groups(event) {
@@ -489,40 +510,6 @@ mod plugin {
         #[test]
         fn equals_cargo_pkg_version() {
             assert_eq!(manifest()["version"], env!("CARGO_PKG_VERSION"));
-        }
-    }
-
-    mod skill_on_a_wait_ended_by_another_session {
-        use super::*;
-
-        /// The bullet of SKILL.md that holds `needle`, on one line.
-        fn bullet_with(needle: &str) -> String {
-            let text = skill_file("SKILL.md").replace("\n  ", " ");
-            text.lines()
-                .find(|l| l.starts_with("- ") && l.contains(needle))
-                .unwrap_or_else(|| panic!("no bullet with {needle}"))
-                .to_owned()
-        }
-
-        #[test]
-        fn calls_it_the_normal_end_after_clear() {
-            let bullet = bullet_with("runs another session");
-            assert!(bullet.contains("/clear"), "{bullet}");
-            assert!(bullet.contains("normal"), "{bullet}");
-        }
-
-        #[test]
-        fn does_not_blame_the_hooks() {
-            let bullet = bullet_with("runs another session");
-            assert!(!bullet.contains("hooks are not reaching"), "{bullet}");
-            assert!(!bullet.contains("tell the user"), "{bullet}");
-        }
-
-        #[test]
-        fn blames_the_hooks_for_session_not_hosted() {
-            let bullet = bullet_with("session_not_hosted");
-            assert!(bullet.contains("hooks are not reaching"), "{bullet}");
-            assert!(bullet.contains("**tell the user**"), "{bullet}");
         }
     }
 

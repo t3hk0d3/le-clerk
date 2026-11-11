@@ -80,8 +80,8 @@ Durations are `<n>s|m|h|d`, up to 30 days.
   the grant and notices. Ctrl+C releases (or cancels while queued), Ctrl+]
   detaches. Without a terminal it prints the grant, or the queued request and
   exits 6; with `--wait` it waits for the grant. **`--wait` is refused in an
-  agent session** (usage error): an agent acquires, and arms `clerk wait`
-  while it is queued.
+  agent session** (usage error): an agent acquires, and the clerk wakes it
+  when its turn comes.
 - **`--interruptible`** (on `acquire` and `run`) is for agent sessions only;
   anyone else gets a usage error. Leases from the command line are never
   interrupted.
@@ -96,9 +96,9 @@ Durations are `<n>s|m|h|d`, up to 30 days.
 - **`extend --cleanup`** asks for the lease's one cleanup extension, while it
   is in its cleanup window (the notice says when); it adds
   `cleanup_extension` seconds once and takes no `--for`.
-- **`wait`** prints your notices as they arrive. Agents run it as a
-  one-batch background command, which ends with the first notice that needs
-  action; `--follow` keeps printing, for tools that stream a command's
+- **`wait`** prints your notices as they arrive. In an agent session it is
+  one batch, ending with the first notice that needs action (the plugin's
+  `Stop` hook does this for agents); `--follow` keeps printing, for tools that stream a command's
   output (`--timeout <d>` gives up after that long with an empty batch,
   `--once` returns after the first batch). Only one wait runs per session. If
   the daemon is stopped on purpose, a batch `wait` ends with exit 0 and says
