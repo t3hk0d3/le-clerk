@@ -914,7 +914,9 @@ impl Command {
                 encode(LeaseView::from(lease))
             }
             Self::GetLease(who, a) => {
-                encode(LeaseView::from(sched.get_lease(tx, &who, &a.lease_id)?))
+                let mut view = LeaseView::from(sched.get_lease(tx, &who, &a.lease_id)?);
+                view.contended = Some(Scheduler::lease_contended(tx, &a.lease_id)?);
+                encode(view)
             }
             Self::LeaseHolder(_, a) => {
                 encode(json!({ "holder": sched.user_holder(tx, &a.lease_id)? }))

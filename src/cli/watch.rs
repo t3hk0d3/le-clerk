@@ -87,7 +87,7 @@ async fn watch(
     let arm = ulid::Ulid::new().to_string();
     // Claiming needs the host; it is only ever touched, never moved.
     let claimer = client.clone().with_host(Some(host.clone()));
-    let mut steps = WaitLoop::new(&client, &caller, host, session_id, &arm, None)?;
+    let mut steps = WaitLoop::new(&client, &caller, host, session_id, &arm, None, true)?;
     let result = until_done(&client, &claimer, &caller, session_id, &mut steps, mine).await;
     let _ = client.agent_disarm(session_id, &arm).await;
     result

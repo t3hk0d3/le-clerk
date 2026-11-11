@@ -80,6 +80,8 @@ pub(super) struct WaitLoop<'a> {
     session_id: &'a str,
     arm: &'a str,
     deadline: Option<Instant>,
+    /// Treat an expiry warning nobody is waiting behind as needing nothing.
+    quiet_uncontended: bool,
     term: Signal,
     int: Signal,
     started: Instant,
@@ -97,6 +99,7 @@ impl<'a> WaitLoop<'a> {
         session_id: &'a str,
         arm: &'a str,
         deadline: Option<Instant>,
+        quiet_uncontended: bool,
     ) -> anyhow::Result<Self> {
         Ok(Self {
             client,
@@ -105,6 +108,7 @@ impl<'a> WaitLoop<'a> {
             session_id,
             arm,
             deadline,
+            quiet_uncontended,
             term: signal(SignalKind::terminate())?,
             int: signal(SignalKind::interrupt())?,
             started: Instant::now(),
@@ -170,7 +174,7 @@ impl<'a> WaitLoop<'a> {
             Some("ended") => Ok(Outcome::Ended(MOVED_ON)),
             Some("notices") => {
                 let all = step["notices"].as_array().cloned().unwrap_or_default();
-                let notices = actionable(self.client, self.caller, self.session_id, all).await?;
+                let notices = self.actionable(all).await?;
                 Ok(if notices.is_empty() {
                     Outcome::Quiet { noise: true }
                 } else {
@@ -179,6 +183,29 @@ impl<'a> WaitLoop<'a> {
             }
             other => anyhow::bail!("the daemon answered the wait with {other:?}"),
         }
+    }
+}
+
+impl WaitLoop<'_> {
+    /// The notices of `all` that need the agent; the others are
+    /// acknowledged here and never printed.
+    async fn actionable(&self, all: Vec<Value>) -> anyhow::Result<Vec<Value>> {
+        let mut keep = Vec::new();
+        let mut noise = Vec::new();
+        for notice in all {
+            if needs_no_action(self.client, self.caller, &notice, self.quiet_uncontended).await {
+                noise.push(notice);
+            } else {
+                keep.push(notice);
+            }
+        }
+        ack(
+            self.client,
+            self.session_id,
+            &noise.iter().collect::<Vec<_>>(),
+        )
+        .await?;
+        Ok(keep)
     }
 }
 
@@ -199,7 +226,7 @@ pub async fn agent(ctx: &Ctx, caller: &Caller, args: &WaitArgs) -> anyhow::Resul
     // This wait's arm token: its steps hold the session's one armed wait.
     let arm = ulid::Ulid::new().to_string();
     let deadline = args.timeout.map(|t| Instant::now() + t);
-    let mut steps = WaitLoop::new(&client, caller, host, session_id, &arm, deadline)?;
+    let mut steps = WaitLoop::new(&client, caller, host, session_id, &arm, deadline, false)?;
     let result = report(md, args, &mut steps).await;
     // However it ended (a batch, a signal, an error), the wait gives its arm
     // up at once, so a wait started right after arms (a Monitor re-armed on
@@ -369,31 +396,15 @@ fn already_armed(md: Format) -> anyhow::Result<()> {
     )
 }
 
-/// The notices of `all` that need the agent; the others are acknowledged
-/// here and never printed.
-async fn actionable(
-    client: &Client,
-    caller: &Caller,
-    session: &str,
-    all: Vec<Value>,
-) -> anyhow::Result<Vec<Value>> {
-    let mut keep = Vec::new();
-    let mut noise = Vec::new();
-    for notice in all {
-        if needs_no_action(client, caller, &notice).await {
-            noise.push(notice);
-        } else {
-            keep.push(notice);
-        }
-    }
-    ack(client, session, &noise.iter().collect::<Vec<_>>()).await?;
-    Ok(keep)
-}
-
 /// Whether `notice` needs nothing from the agent, so it must not end a
 /// wait (waking an agent re-reads its whole conversation): a queue move, a
 /// lease that ended cleanly, or the cleanup notice of a lease already over.
-async fn needs_no_action(client: &Client, caller: &Caller, notice: &Value) -> bool {
+async fn needs_no_action(
+    client: &Client,
+    caller: &Caller,
+    notice: &Value,
+    quiet_uncontended: bool,
+) -> bool {
     match notice["kind"].as_str() {
         Some("position_changed") => true,
         Some("lease_ended") => notice["dirty"].is_null(),
@@ -405,6 +416,15 @@ async fn needs_no_action(client: &Client, caller: &Caller, notice: &Value) -> bo
                 .call("get_lease", caller, json!({ "lease_id": lease }))
                 .await
                 .is_ok_and(|l| l["state"] == "ended")
+        }
+        Some("expiry_warning") if quiet_uncontended => {
+            let Some(lease) = notice["lease_id"].as_str() else {
+                return false;
+            };
+            client
+                .call("get_lease", caller, json!({ "lease_id": lease }))
+                .await
+                .is_ok_and(|l| uncontended(&l))
         }
         _ => false,
     }
@@ -637,4 +657,30 @@ pub(super) async fn ack(client: &Client, session: &str, notices: &[&Value]) -> a
         client.agent_ack(session, &ids).await?;
     }
     Ok(())
+}
+
+/// Whether the `get_lease` answer `lease` says nobody waits for its unit. An
+/// older daemon does not say, which counts as someone waiting.
+fn uncontended(lease: &Value) -> bool {
+    lease["contended"] == false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lease_nobody_waits_for_is_uncontended() {
+        assert!(uncontended(&json!({"contended": false})));
+    }
+
+    #[test]
+    fn a_lease_someone_waits_for_is_not() {
+        assert!(!uncontended(&json!({"contended": true})));
+    }
+
+    #[test]
+    fn an_answer_without_the_field_is_not() {
+        assert!(!uncontended(&json!({"state": "held"})));
+    }
 }

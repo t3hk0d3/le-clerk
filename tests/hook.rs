@@ -1046,6 +1046,52 @@ mod cli {
                 }
             }
 
+            mod on_an_expiry_warning {
+                use super::*;
+
+                #[test]
+                fn uncontended_is_acknowledged_without_waking() {
+                    let env = Env::new();
+                    seed(&env);
+                    let host = Host::spawn();
+                    let (body, code) =
+                        agent(&env, "s1", &host, &["acquire", "board", "--for", "5s"]);
+                    assert_eq!(code, Some(0), "{body}");
+                    let mut watch = Watch::start(&env, "s1", &host, false);
+                    until_armed(&env, "s1", &host);
+                    thread::sleep(Duration::from_secs(8));
+                    assert!(watch.running());
+                }
+
+                #[test]
+                fn contended_wakes() {
+                    let env = Env::new();
+                    seed(&env);
+                    let (host, other) = (Host::spawn(), Host::spawn());
+                    let (body, code) =
+                        agent(&env, "s1", &host, &["acquire", "board", "--for", "5s"]);
+                    assert_eq!(code, Some(0), "{body}");
+                    let (body, code) =
+                        agent(&env, "s2", &other, &["acquire", "board", "--for", "9m"]);
+                    assert_eq!(code, Some(6), "{body}");
+                    let text = wake(&Watch::start(&env, "s1", &host, false).finish());
+                    assert!(text.contains("expiry_warning"), "{text}");
+                }
+
+                #[test]
+                fn clerk_wait_still_prints_an_uncontended_one() {
+                    let env = Env::new();
+                    seed(&env);
+                    let host = Host::spawn();
+                    let (body, code) =
+                        agent(&env, "s1", &host, &["acquire", "board", "--for", "5s"]);
+                    assert_eq!(code, Some(0), "{body}");
+                    let (body, code) = agent(&env, "s1", &host, &["wait", "--timeout", "9s"]);
+                    assert_eq!(code, Some(0), "{body}");
+                    assert_eq!(body["notices"][0]["kind"], "expiry_warning", "{body}");
+                }
+            }
+
             mod on_sigterm {
                 use super::*;
 
@@ -1100,6 +1146,42 @@ mod cli {
                     env.ok(&["daemon", "stop"]);
                     assert_quiet(&watch.finish());
                 }
+            }
+        }
+
+        mod get_lease {
+            use super::*;
+
+            fn contended(env: &Env, lease: &str) -> Value {
+                let caller = leclerk::model::Caller {
+                    holder: leclerk::model::HolderRef::AgentSession {
+                        session_id: "s1".to_owned(),
+                    },
+                    project: None,
+                    override_reason: None,
+                };
+                let args = json!({ "lease_id": lease });
+                env.rpc("get_lease", &caller, args).unwrap()["contended"].clone()
+            }
+
+            #[test]
+            fn on_someone_queued_answers_contended_true() {
+                let env = Env::new();
+                seed(&env);
+                let (host, other) = (Host::spawn(), Host::spawn());
+                let lease = holds(&env, "s1", &host);
+                let (body, code) = agent(&env, "s2", &other, &["acquire", "board", "--for", "9m"]);
+                assert_eq!(code, Some(6), "{body}");
+                assert_eq!(contended(&env, &lease), json!(true));
+            }
+
+            #[test]
+            fn on_nobody_queued_answers_contended_false() {
+                let env = Env::new();
+                seed(&env);
+                let host = Host::spawn();
+                let lease = holds(&env, "s1", &host);
+                assert_eq!(contended(&env, &lease), json!(false));
             }
         }
 

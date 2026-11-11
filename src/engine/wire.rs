@@ -210,6 +210,9 @@ impl AcquireView {
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Serialize)]
 pub struct LeaseView {
+    /// Whether someone waits for its unit; only `get_lease` says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contended: Option<bool>,
     pub lease_id: LeaseId,
     pub resource: ResourceId,
     pub unit: UnitId,
@@ -273,6 +276,7 @@ impl From<MyLeases> for MyLeasesView {
 impl From<Lease> for LeaseView {
     fn from(l: Lease) -> Self {
         Self {
+            contended: None,
             lease_id: l.id,
             resource: l.resource,
             unit: l.unit,

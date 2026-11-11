@@ -1629,6 +1629,16 @@ impl Scheduler {
         Self::lease_view(tx, lease)
     }
 
+    /// Whether someone waits for the unit of lease `id`, a linked unit, or
+    /// any unit of its resource.
+    ///
+    /// # Errors
+    /// [`SchedulerError::NotFound`] for an unknown lease.
+    pub fn lease_contended(tx: &Tx, id: &LeaseId) -> Result<bool, SchedulerError> {
+        let lease = leases::find_lease(tx, id)?.ok_or(SchedulerError::NotFound)?;
+        Self::has_waiter(tx, &lease)
+    }
+
     /// The holder of live lease `id`, only when it is a `User` holder: the
     /// user's CLI acts as that holder on leases it made. Any other holder
     /// is not disclosed.
