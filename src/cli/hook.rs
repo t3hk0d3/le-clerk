@@ -275,7 +275,7 @@ impl Hook {
     /// Show the notices no hook has shown yet, and mark them shown.
     async fn pre_tool_use(&self) -> anyhow::Result<Option<Value>> {
         // A subagent's tool call: the notices are for the main agent, which
-        // holds the leases and arms the wait.
+        // holds the leases.
         if self.input.agent_id.is_some() {
             return Ok(None);
         }

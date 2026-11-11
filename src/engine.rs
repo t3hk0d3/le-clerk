@@ -460,7 +460,7 @@ impl Drop for Parked<'_> {
 }
 
 /// Open waits (blocking notice waits), by holder key, and each agent
-/// session's armed wait: what the Stop hook asks through `session_brief`.
+/// session's armed wait: what `leases --mine` asks through `session_brief`.
 #[derive(Default)]
 struct OpenWaits {
     counts: Mutex<HashMap<String, usize>>,

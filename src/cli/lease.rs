@@ -568,9 +568,9 @@ pub async fn claim(client: &Client, caller: &Caller, lease: &str) -> Result<Valu
         tokio::time::sleep(Duration::from_millis(ms)).await;
     }
     let args = json!({ "lease_id": lease });
-    match client.call("claim", caller, args.clone()).await {
+    match client.call_riding("claim", caller, args.clone()).await {
         Ok(view) => Ok(view),
-        Err(e) => match client.call("get_lease", caller, args).await {
+        Err(e) => match client.call_riding("get_lease", caller, args).await {
             Ok(view) if matches!(view["state"].as_str(), Some("held" | "paused")) => Ok(view),
             _ => Err(e),
         },

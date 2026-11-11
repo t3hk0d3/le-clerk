@@ -8,8 +8,10 @@
 //! nothing, another wait holding the arm, the session moved on (`/clear`),
 //! the process gone, the hook's timeout, the daemon gone.
 //!
-//! It never makes a host-reporting RPC: a watcher left over from before
-//! `/clear` must not move the process back to its old session.
+//! It never reports its host as the session's: a watcher left over from
+//! before `/clear` must not move the process back to its old session. It
+//! starts no daemon, though like `clerk wait` it can revive one that crashed
+//! after it connected.
 //!
 //! `claude -p` runs this hook as a blocking one (a known issue, see
 //! `docs/claude-code.md`).
@@ -109,7 +111,9 @@ async fn until_done(
                 let batch = wait::batch(claimer, caller, &notices, "").await;
                 wake(&report(&batch))?;
                 let all: Vec<&Value> = notices.iter().collect();
-                wait::ack(client, session_id, &all).await?;
+                // The report is out, so wake whatever happens: a notice left
+                // unacknowledged is only reported again.
+                let _ = wait::ack(client, session_id, &all).await;
                 return Ok(ExitCode::from(WAKE));
             }
             Outcome::Quiet { noise } => {

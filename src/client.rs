@@ -640,6 +640,20 @@ impl Client {
         &self.daemon
     }
 
+    /// [`Client::call`], riding out a daemon restart.
+    ///
+    /// # Errors
+    /// As [`Client::call`], once reconnecting has given up.
+    pub async fn call_riding(
+        &self,
+        method: &str,
+        caller: &Caller,
+        args: Value,
+    ) -> Result<Value, ApiError> {
+        self.riding_restarts(|| self.call(method, caller, args.clone()))
+            .await
+    }
+
     /// This client with every request also reporting `host`, the process
     /// running the calling agent session (`CLAUDE_PID`).
     #[must_use]
@@ -894,6 +908,12 @@ impl Client {
     /// # Errors
     /// As [`Client::call`].
     pub async fn agent_ack(&self, session: &str, ids: &[String]) -> Result<Value, ApiError> {
+        self.riding_restarts(|| self.agent_ack_once(session, ids))
+            .await
+    }
+
+    /// One [`Client::agent_ack`] request.
+    async fn agent_ack_once(&self, session: &str, ids: &[String]) -> Result<Value, ApiError> {
         let body = serde_json::to_vec(&json!({ "session": session, "ids": ids }))
             .map_err(|e| ApiError::new("invalid_request", e.to_string()))?;
         let (status, body) = send(

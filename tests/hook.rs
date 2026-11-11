@@ -631,8 +631,13 @@ mod cli {
                 }
 
                 fn with_input(env: &Env, doc: &str, host: &Host) -> Self {
+                    Self::with_vars(env, doc, host, &[])
+                }
+
+                fn with_vars(env: &Env, doc: &str, host: &Host, vars: &[(&str, &str)]) -> Self {
                     let mut child = Command::new(env!("CARGO_BIN_EXE_clerk"))
                         .args(["hook", "watch"])
+                        .envs(vars.iter().copied())
                         .env("CLERK_HOME", env.home())
                         .env_remove(SESSION_VAR)
                         .env(CLAUDE_PID, host.pid().to_string())
@@ -1079,6 +1084,64 @@ mod cli {
                     let (body, code) = agent(&env, "s1", &host, &["wait", "--timeout", "9s"]);
                     assert_eq!(code, Some(0), "{body}");
                     assert_eq!(body["notices"][0]["kind"], "expiry_warning", "{body}");
+                }
+            }
+
+            mod on_a_notice_a_hook_already_showed {
+                use super::*;
+
+                #[test]
+                fn does_not_wake_for_it_again() {
+                    let env = Env::new();
+                    seed(&env);
+                    seed_rig(&env);
+                    let (host, other) = (Host::spawn(), Host::spawn());
+                    holds(&env, "s1", &host);
+                    let (body, code) = agent(&env, "s1", &host, &["acquire", "rig", "--for", "9m"]);
+                    assert_eq!(code, Some(0), "{body}");
+                    override_it(&env, &other);
+                    assert!(context_of(&pre_tool_use(&env, "s1", &host)).contains("overridden"));
+                    let mut watch = Watch::start(&env, "s1", &host, false);
+                    thread::sleep(Duration::from_secs(4));
+                    assert!(watch.running());
+                }
+
+                #[test]
+                fn still_claims_and_wakes_for_an_offer() {
+                    let env = Env::new();
+                    seed(&env);
+                    let other = Host::spawn();
+                    let _ = offered_to_s2(&env, &other);
+                    assert!(context_of(&pre_tool_use(&env, "s2", &other)).contains("offered"));
+                    wake(&Watch::start(&env, "s2", &other, false).finish());
+                    let (mine, _) = agent(&env, "s2", &other, &["leases", "--mine"]);
+                    assert_eq!(mine["leases"][0]["state"], "held", "{mine}");
+                }
+            }
+
+            mod on_the_daemon_dying_during_a_claim {
+                use super::*;
+
+                #[test]
+                fn still_claims_and_wakes() {
+                    let env = Env::new();
+                    seed(&env);
+                    let other = Host::spawn();
+                    let _ = offered_to_s2(&env, &other);
+                    let pid = env.ok(&["daemon", "status"])["pid"].to_string();
+                    let doc = input("watch", "s2", &json!({ "stop_hook_active": false }));
+                    let watch = Watch::with_vars(
+                        &env,
+                        &doc,
+                        &other,
+                        &[("CLERK_TEST_CLAIM_DELAY_MS", "2000")],
+                    );
+                    thread::sleep(Duration::from_secs(1));
+                    let killed = Command::new("kill").args(["-9", &pid]).status().unwrap();
+                    assert!(killed.success());
+                    wake(&watch.finish());
+                    let (mine, _) = agent(&env, "s2", &other, &["leases", "--mine"]);
+                    assert_eq!(mine["leases"][0]["state"], "held", "{mine}");
                 }
             }
 

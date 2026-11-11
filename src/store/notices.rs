@@ -69,6 +69,10 @@ pub struct Notice {
     /// What the recipient should do, in plain words.
     pub action: String,
     pub created_at: i64,
+    /// A hook already put this notice in the agent's context; only set on
+    /// notices returned to a wait, never stored.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shown: bool,
 }
 
 impl Notice {
@@ -90,6 +94,7 @@ impl Notice {
             cleanup_confirmed: None,
             action,
             created_at,
+            shown: false,
         }
     }
 }
@@ -356,10 +361,14 @@ pub fn returned(
     let mut mark = tx
         .conn()
         .prepare("UPDATE notices SET returned_at = COALESCE(returned_at, ?2) WHERE row_id = ?1")?;
+    let mut shown = tx
+        .conn()
+        .prepare("SELECT hook_shown_at IS NOT NULL FROM notices WHERE row_id = ?1")?;
     page.live
         .into_iter()
-        .map(|(row, notice)| {
+        .map(|(row, mut notice)| {
             mark.execute(rusqlite::params![row, now_ms])?;
+            notice.shown = shown.query_row([row], |r| r.get(0))?;
             Ok(notice)
         })
         .collect()

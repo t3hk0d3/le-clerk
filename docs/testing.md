@@ -61,17 +61,17 @@ directory you already trust, or use `claude -p` (no trust prompt).
 Afterwards: exit the sessions, `$T7/clerk-user.sh daemon stop`,
 `$T7/tm.sh stop`.
 
-1. **Two sessions, one board: the second queues, then its wait wakes it.**
+1. **Two sessions, one board: the second queues, then the clerk wakes it.**
    Start sessions A and B (`tm.sh start A -`, `tm.sh start B -`). Ask A to
    lease `c6-boards`; ask B the same. B reports "queued at position 1" and
-   runs `clerk wait` in the background. Ask A to release. Expect B, without
-   a prompt, to read the wait's output, with the offer already claimed, and
-   report the grant.
-2. **An idle session is woken by an expiry warning.** Let a session lease
-   for `2m` (the warning comes at 20 % of the duration, at most 5 min) with a
-   wait running (queue a second request, or lease `--interruptible`: a plain
-   lease needs no wait), then leave it idle. Expect it to wake about 24 s
-   before the end and extend, release, or ask.
+   ends its turn, running no wait. Ask A to release. Expect B, without a
+   prompt, to wake on "Stop hook feedback" with the offer already claimed,
+   and report the grant.
+2. **An idle session is woken by an expiry warning when someone waits.** Let
+   a session lease for `2m` (the warning comes at 20 % of the duration, at
+   most 5 min), queue a second request for the unit from another session,
+   then leave the first idle. Expect it to wake about 24 s before the end and
+   extend, release, or ask. With nobody queued it is not woken.
 3. **`/clear` releases.** A session holds a lease; type `/clear`. Expect
    `clerk leases` to show the lease gone at once, and the new conversation's
    first answer to know it was released (the SessionStart brief).
@@ -91,11 +91,9 @@ Afterwards: exit the sessions, `$T7/clerk-user.sh daemon stop`,
    `reconnect_grace`, then the unit free and dirty (`holder_gone`). Again,
    but start `claude --continue` within the grace: the lease stays, and the
    brief lists it.
-5. **The Stop hook reminder appears once.** In `claude -p`, have the agent
-   lease something interruptibly (`--interruptible`) and end its turn
-   without a wait. Expect exactly one Stop block whose reason starts "Le
-   Clerk: this session has 1 live lease but no clerk wait is armed", and a
-   second Stop (with `stop_hook_active`) that lets the turn end.
+5. **`claude -p` ends once it holds nothing.** Have the agent lease
+   something and release it, and expect the run to end within seconds of its
+   reply. If it ends still holding the lease, it blocks (a known issue).
 6. **Registration follows the skill.** Make fake device files (e.g.
    `/tmp/hub/serial/by-id/usb-Espressif_…-if00`, two of a kind plus one
    other) and ask: "Register the boards on my hub", saying where they are.

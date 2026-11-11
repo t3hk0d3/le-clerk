@@ -84,8 +84,9 @@ pub(super) struct WaitLoop<'a> {
     session_id: &'a str,
     arm: &'a str,
     deadline: Option<Instant>,
-    /// Treat an expiry warning nobody is waiting behind as needing nothing.
-    quiet_uncontended: bool,
+    /// Waking costs a re-read of the conversation: an expiry warning nobody
+    /// is waiting behind, or a notice a hook already showed, needs nothing.
+    quiet: bool,
     term: Signal,
     int: Signal,
     started: Instant,
@@ -103,7 +104,7 @@ impl<'a> WaitLoop<'a> {
         session_id: &'a str,
         arm: &'a str,
         deadline: Option<Instant>,
-        quiet_uncontended: bool,
+        quiet: bool,
     ) -> anyhow::Result<Self> {
         Ok(Self {
             client,
@@ -112,7 +113,7 @@ impl<'a> WaitLoop<'a> {
             session_id,
             arm,
             deadline,
-            quiet_uncontended,
+            quiet,
             term: signal(SignalKind::terminate())?,
             int: signal(SignalKind::interrupt())?,
             started: Instant::now(),
@@ -197,18 +198,19 @@ impl WaitLoop<'_> {
         let mut keep = Vec::new();
         let mut noise = Vec::new();
         for notice in all {
-            if needs_no_action(self.client, self.caller, &notice, self.quiet_uncontended).await {
+            if needs_no_action(self.client, self.caller, &notice, self.quiet).await {
                 noise.push(notice);
             } else {
                 keep.push(notice);
             }
         }
-        ack(
+        // A failed acknowledgement only brings them back on the next step.
+        let _ = ack(
             self.client,
             self.session_id,
             &noise.iter().collect::<Vec<_>>(),
         )
-        .await?;
+        .await;
         Ok(keep)
     }
 }
@@ -403,12 +405,11 @@ fn already_armed(md: Format) -> anyhow::Result<()> {
 /// Whether `notice` needs nothing from the agent, so it must not end a
 /// wait (waking an agent re-reads its whole conversation): a queue move, a
 /// lease that ended cleanly, or the cleanup notice of a lease already over.
-async fn needs_no_action(
-    client: &Client,
-    caller: &Caller,
-    notice: &Value,
-    quiet_uncontended: bool,
-) -> bool {
+async fn needs_no_action(client: &Client, caller: &Caller, notice: &Value, quiet: bool) -> bool {
+    // An offer still has to be claimed, even one the agent has seen.
+    if quiet && notice["shown"] == true && notice["kind"] != "offered" {
+        return true;
+    }
     match notice["kind"].as_str() {
         Some("position_changed") => true,
         Some("lease_ended") => notice["dirty"].is_null(),
@@ -421,7 +422,7 @@ async fn needs_no_action(
                 .await
                 .is_ok_and(|l| l["state"] == "ended")
         }
-        Some("expiry_warning") if quiet_uncontended => {
+        Some("expiry_warning") if quiet => {
             let Some(lease) = notice["lease_id"].as_str() else {
                 return false;
             };

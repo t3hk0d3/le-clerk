@@ -108,7 +108,8 @@ unless either of Claude Code's variables (`CLAUDE_CODE_SESSION_ID`,
 Claude Code's hook input from stdin, ask the daemon about the session, and
 **fail open**: if the daemon isn't running, is slow or answers with an error,
 the hook exits 0 with no output and the agent carries on. They never start
-the daemon. Clerk keeps each hook under 2 s (1.5 s for SessionEnd, Claude
+the daemon (a running watcher can revive one that crashed, as `clerk wait`
+does). Clerk keeps each hook under 2 s (1.5 s for SessionEnd, Claude
 Code's limit); `hooks.json` allows 3 s (1.5 s for SessionEnd). The `Stop`
 hook is the exception: it runs on in the background, for up to 24.8 days.
 
@@ -181,11 +182,14 @@ the JSON instead (with `summary` and `next`). The format is described in
 
 ## Known issues
 
-- **`claude -p` that ends while holding a lease blocks.** Claude Code does
-  not background `asyncRewake` hooks in `-p`, so the `Stop` hook runs in the
-  foreground: the run stays open until a notice arrives or the hook times
-  out (up to 24.8 days). A run holding nothing ends at once. Release
-  every lease before the run ends; the skill tells agents to.
+- **`claude -p` that ends while holding a lease or a queued request
+  blocks.** Claude Code does not background `asyncRewake` hooks in `-p`, so
+  the `Stop` hook runs in the foreground: the run stays open until a notice
+  that needs action arrives, which continues the run, or the hook times out
+  (up to 24.8 days). A lease released with `--cleanup` counts as held until
+  its cleanup window ends. A run holding nothing ends at once. Release every
+  lease and cancel every request before the run ends; the skill tells agents
+  to.
 
 ## Problems
 
