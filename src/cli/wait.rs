@@ -1,5 +1,6 @@
 //! `clerk wait` in an agent session: notices for Claude Code's Monitor
-//! tool (`--follow`) or a background command (one batch).
+//! tool (`--follow`) or a background command (one batch). Its steps
+//! ([`WaitLoop`]) also drive `clerk hook watch`.
 //!
 //! Each step long-polls the daemon for [`STEP`] (`GET /v1/agent/wait`).
 //! Notices come back undelivered; an `offered` one is claimed first
@@ -17,10 +18,10 @@ use std::time::Duration;
 
 use anyhow::Context;
 use leclerk::client::{ApiError, Client, DaemonError, RECONNECT_FOR};
-use leclerk::model::{Caller, HolderRef};
+use leclerk::model::{Caller, HolderRef, Host};
 use leclerk::scheduler::liveness::host_alive;
 use serde_json::{Value, json};
-use tokio::signal::unix::{SignalKind, signal};
+use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::time::Instant;
 
 use super::Ctx;
@@ -44,6 +45,143 @@ pub const ARM_AGAIN: &str = "While you are queued or hold an interruptible lease
      `clerk wait` running with the Bash tool's run_in_background (timeout 7200000); it costs \
      nothing while idle. When it completes, read its output and act on it.";
 
+/// Why a wait ends when its Claude Code process has exited.
+const HOST_GONE: &str = "Claude Code process running this session has exited";
+
+/// Why a wait ends when its process has moved to another session.
+const MOVED_ON: &str = "this Claude Code process runs another session now";
+
+/// What one step of a [`WaitLoop`] came to.
+pub(super) enum Outcome {
+    /// Notices that need the agent, not yet acknowledged.
+    Notices(Vec<Value>),
+    /// Nothing for the agent; `noise` when notices were acknowledged
+    /// silently, so what the session holds may have changed.
+    Quiet { noise: bool },
+    /// Another wait holds the session's arm.
+    Armed,
+    /// The session is no longer running in its process.
+    Ended(&'static str),
+    /// SIGTERM or SIGINT.
+    Stopped,
+    /// `--timeout` has passed.
+    TimedOut,
+    /// The daemon was stopped on purpose.
+    DaemonStopped,
+    /// The daemon now speaks another protocol.
+    ProtocolMismatch,
+}
+
+/// The steps of an agent's wait, for `clerk wait` and `clerk hook watch`.
+pub(super) struct WaitLoop<'a> {
+    client: &'a Client,
+    caller: &'a Caller,
+    host: Host,
+    session_id: &'a str,
+    arm: &'a str,
+    deadline: Option<Instant>,
+    term: Signal,
+    int: Signal,
+    started: Instant,
+    first: bool,
+    /// Since when steps go unanswered: the give-up budget outlives a step.
+    unreached_since: Option<Instant>,
+}
+
+impl<'a> WaitLoop<'a> {
+    /// A wait holding `arm`, ending by `deadline` if there is one.
+    pub(super) fn new(
+        client: &'a Client,
+        caller: &'a Caller,
+        host: Host,
+        session_id: &'a str,
+        arm: &'a str,
+        deadline: Option<Instant>,
+    ) -> anyhow::Result<Self> {
+        Ok(Self {
+            client,
+            caller,
+            host,
+            session_id,
+            arm,
+            deadline,
+            term: signal(SignalKind::terminate())?,
+            int: signal(SignalKind::interrupt())?,
+            started: Instant::now(),
+            first: true,
+            unreached_since: None,
+        })
+    }
+
+    /// One step.
+    ///
+    /// # Errors
+    /// The daemon's errors, other than the ends [`Outcome`] names.
+    pub(super) async fn next(&mut self) -> anyhow::Result<Outcome> {
+        if !host_alive(&self.host) {
+            return Ok(Outcome::Ended(HOST_GONE));
+        }
+        if self.deadline.is_some_and(|d| Instant::now() >= d) {
+            return Ok(Outcome::TimedOut);
+        }
+        // A step, reconnecting included, ends by --timeout, and soon enough
+        // to notice the host gone.
+        let bound = self.deadline.map_or(Instant::now() + STEP_BOUND, |d| {
+            d.min(Instant::now() + STEP_BOUND)
+        });
+        let wait = self.client.agent_wait(
+            self.session_id,
+            &self.host,
+            STEP.as_secs(),
+            self.first,
+            self.arm,
+            Some(bound),
+        );
+        let step = tokio::select! {
+            got = wait => match got {
+                Ok(step) => step,
+                Err(e) => return daemon_gone(e),
+            },
+            _ = self.term.recv() => return Ok(Outcome::Stopped),
+            _ = self.int.recv() => return Ok(Outcome::Stopped),
+        };
+        let was_first = self.first;
+        self.first = false;
+        if gave_up_waiting(&mut self.unreached_since, step["status"] == "unreached") {
+            return daemon_gone(daemon_never_came_back());
+        }
+        match step["status"].as_str() {
+            Some("timeout") => Ok(Outcome::Quiet { noise: false }),
+            // Not answered in time (the daemon is away): the checks above
+            // run again, and the arm is still to be taken.
+            Some("unreached") => {
+                self.first = was_first;
+                Ok(Outcome::Quiet { noise: false })
+            }
+            // Another wait holds the arm. It may be a wait that was killed
+            // outright and could not give it up: wait that hold out once
+            // before giving way.
+            Some("armed") if was_first && self.started.elapsed() < ARM_GRACE => {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                self.first = true;
+                Ok(Outcome::Quiet { noise: false })
+            }
+            Some("armed") => Ok(Outcome::Armed),
+            Some("ended") => Ok(Outcome::Ended(MOVED_ON)),
+            Some("notices") => {
+                let all = step["notices"].as_array().cloned().unwrap_or_default();
+                let notices = actionable(self.client, self.caller, self.session_id, all).await?;
+                Ok(if notices.is_empty() {
+                    Outcome::Quiet { noise: true }
+                } else {
+                    Outcome::Notices(notices)
+                })
+            }
+            other => anyhow::bail!("the daemon answered the wait with {other:?}"),
+        }
+    }
+}
+
 /// Run `clerk wait` for agent session `caller`.
 ///
 /// # Errors
@@ -53,13 +191,16 @@ pub async fn agent(ctx: &Ctx, caller: &Caller, args: &WaitArgs) -> anyhow::Resul
     let HolderRef::AgentSession { session_id } = &caller.holder else {
         anyhow::bail!("not an agent session");
     };
+    let md = Format::of(ctx.out);
     let client = match ctx.waiting_client().await {
-        Err(DaemonError::Stopped) => return daemon_stopped(Format::of(ctx.out), args),
+        Err(DaemonError::Stopped) => return daemon_stopped(md, args),
         got => got?,
     };
     // This wait's arm token: its steps hold the session's one armed wait.
     let arm = ulid::Ulid::new().to_string();
-    let result = steps(ctx, caller, args, &client, host, session_id, &arm).await;
+    let deadline = args.timeout.map(|t| Instant::now() + t);
+    let mut steps = WaitLoop::new(&client, caller, host, session_id, &arm, deadline)?;
+    let result = report(md, args, &mut steps).await;
     // However it ended (a batch, a signal, an error), the wait gives its arm
     // up at once, so a wait started right after arms (a Monitor re-armed on
     // expiry). Best effort: the hold lapses by itself anyway.
@@ -67,112 +208,46 @@ pub async fn agent(ctx: &Ctx, caller: &Caller, args: &WaitArgs) -> anyhow::Resul
     result
 }
 
-/// The steps of an agent's wait, until it has something to print or ends.
-async fn steps(
-    ctx: &Ctx,
-    caller: &Caller,
-    args: &WaitArgs,
-    client: &Client,
-    host: leclerk::model::Host,
-    session_id: &str,
-    arm: &str,
-) -> anyhow::Result<()> {
-    let md = Format::of(ctx.out);
-    let mut term = signal(SignalKind::terminate())?;
-    let mut int = signal(SignalKind::interrupt())?;
-    let deadline = args.timeout.map(|t| Instant::now() + t);
-    let started = Instant::now();
-    let mut first = true;
-    // Since when steps go unanswered: the give-up budget outlives a step.
-    let mut unreached_since: Option<Instant> = None;
+/// Run `steps` and print what they bring, until a batch is printed or the
+/// wait ends.
+async fn report(md: Format, args: &WaitArgs, steps: &mut WaitLoop<'_>) -> anyhow::Result<()> {
     loop {
-        if let Some(over) = due_to_stop(md, &host, deadline) {
-            return over;
-        }
-        // A step, reconnecting included, ends by --timeout, and soon enough
-        // to notice the host gone.
-        let bound = deadline.map_or(Instant::now() + STEP_BOUND, |d| {
-            d.min(Instant::now() + STEP_BOUND)
-        });
-        let step = tokio::select! {
-            got = client.agent_wait(session_id, &host, STEP.as_secs(), first, arm, Some(bound)) => match got {
-                Ok(step) => step,
-                Err(e) => return daemon_gone(md, args, e),
-            },
-            _ = term.recv() => return finish(md, &stopped()),
-            _ = int.recv() => return finish(md, &stopped()),
-        };
-        let was_first = first;
-        first = false;
-        if gave_up_waiting(&mut unreached_since, step["status"] == "unreached") {
-            return daemon_gone(md, args, daemon_never_came_back());
-        }
-        match step["status"].as_str() {
-            Some("timeout") => {}
-            // Not answered in time (the daemon is away): the checks above
-            // run again, and the arm is still to be taken.
-            Some("unreached") => first = was_first,
-            // Another wait holds the arm. It may be a wait that was killed
-            // outright and could not give it up: wait that hold out once
-            // before giving way.
-            Some("armed") if was_first && started.elapsed() < ARM_GRACE => {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                first = true;
-            }
-            Some("armed") => return already_armed(md),
-            Some("ended") => {
-                return finish(
-                    md,
-                    &ended("this Claude Code process runs another session now"),
-                );
-            }
-            Some("notices") => {
-                let all = step["notices"].as_array().cloned().unwrap_or_default();
-                if show_notices(client, caller, session_id, args, md, all).await? {
+        match steps.next().await? {
+            Outcome::Quiet { .. } => {}
+            Outcome::Notices(notices) => {
+                if show_notices(steps, args, md, notices).await? {
                     return Ok(());
                 }
             }
-            other => anyhow::bail!("the daemon answered the wait with {other:?}"),
+            Outcome::Armed => return already_armed(md),
+            Outcome::Ended(why) => return finish(md, &ended(why)),
+            Outcome::Stopped => return finish(md, &stopped()),
+            Outcome::TimedOut => {
+                return finish(md, &empty(&["No notices arrived before --timeout."]));
+            }
+            Outcome::DaemonStopped => return daemon_stopped(md, args),
+            Outcome::ProtocolMismatch => {
+                return finish(
+                    md,
+                    &gone(
+                        "the clerk was upgraded to a version this wait cannot talk to",
+                        "Start the wait again (the new `clerk` on PATH speaks the new protocol).",
+                    ),
+                );
+            }
         }
     }
 }
 
-/// The end of the wait before the next step: `Some` once the host process
-/// has exited or `--timeout` has passed.
-fn due_to_stop(
-    md: Format,
-    host: &leclerk::model::Host,
-    deadline: Option<Instant>,
-) -> Option<anyhow::Result<()>> {
-    if !host_alive(host) {
-        return Some(finish(
-            md,
-            &ended("Claude Code process running this session has exited"),
-        ));
-    }
-    if deadline.is_some_and(|d| Instant::now() >= d) {
-        return Some(finish(
-            md,
-            &empty(&["No notices arrived before --timeout."]),
-        ));
-    }
-    None
-}
-
-/// Print what a step brought and acknowledge it. Returns whether the wait
-/// is over: a batch wait ends at its first notices, `--follow` goes on.
+/// Print `notices` and acknowledge them. Returns whether the wait is over:
+/// a batch wait ends at its first notices, `--follow` goes on.
 async fn show_notices(
-    client: &Client,
-    caller: &Caller,
-    session_id: &str,
+    steps: &WaitLoop<'_>,
     args: &WaitArgs,
     md: Format,
-    all: Vec<Value>,
+    notices: Vec<Value>,
 ) -> anyhow::Result<bool> {
-    let notices = actionable(client, caller, session_id, all).await?;
-    if notices.is_empty() {
-        return Ok(false);
-    }
+    let (client, caller, session_id) = (steps.client, steps.caller, steps.session_id);
     if args.follow {
         for notice in notices {
             let claimed = claim_if_offered(client, caller, &notice).await;
@@ -182,15 +257,21 @@ async fn show_notices(
         }
         return Ok(false);
     }
-    print(md, &batch(client, caller, &notices).await)?;
+    print(md, &batch(client, caller, &notices, ARM_AGAIN).await)?;
     let all: Vec<&Value> = notices.iter().collect();
     ack(client, session_id, &all).await?;
     Ok(true)
 }
 
 /// The result of a batch wait over `notices`: offers claimed on the way
-/// are reported as claimed leases, not as the offers they answered.
-async fn batch(client: &Client, caller: &Caller, notices: &[Value]) -> Value {
+/// are reported as claimed leases, not as the offers they answered. `tail`
+/// ends its next step.
+pub(super) async fn batch(
+    client: &Client,
+    caller: &Caller,
+    notices: &[Value],
+    tail: &str,
+) -> Value {
     let mut claimed = Vec::new();
     let mut summary = Vec::new();
     let mut shown = Vec::new();
@@ -217,7 +298,7 @@ async fn batch(client: &Client, caller: &Caller, notices: &[Value]) -> Value {
         summary.push(action_of(notice));
         shown.push(notice.clone());
     }
-    let next = batch_next(&claimed, notices.len() - claimed.len());
+    let next = batch_next(&claimed, notices.len() - claimed.len(), tail);
     json!({
         "notices": shown,
         "claimed": claimed,
@@ -227,10 +308,12 @@ async fn batch(client: &Client, caller: &Caller, notices: &[Value]) -> Value {
 }
 
 /// The `next` of a batch that claimed `claimed` offers and has `others`
-/// notices to act on besides.
-fn batch_next(claimed: &[Value], others: usize) -> String {
+/// notices to act on besides, ending with `tail`.
+fn batch_next(claimed: &[Value], others: usize, tail: &str) -> String {
     if claimed.is_empty() {
-        return format!("Act on each notice as it says. {ARM_AGAIN}");
+        return format!("Act on each notice as it says. {tail}")
+            .trim_end()
+            .to_owned();
     }
     let ids: Vec<&str> = claimed
         .iter()
@@ -249,8 +332,8 @@ fn batch_next(claimed: &[Value], others: usize) -> String {
         next.push_str(" Act on each other notice as it says.");
     }
     next.push(' ');
-    next.push_str(ARM_AGAIN);
-    next
+    next.push_str(tail);
+    next.trim_end().to_owned()
 }
 
 /// Track `unreached` steps since `since`; whether they went on for
@@ -424,19 +507,13 @@ fn ended(why: &str) -> Value {
     })
 }
 
-/// End a wait on the daemon's error `e`: said in words when the daemon went
-/// away for good, stopped or replaced by one speaking another protocol (a
-/// restart is ridden out inside the client).
-fn daemon_gone(md: Format, args: &WaitArgs, e: ApiError) -> anyhow::Result<()> {
+/// The outcome of the daemon's error `e`: an end of the wait when the
+/// daemon went away for good, stopped or replaced by one speaking another
+/// protocol (a restart is ridden out inside the client).
+fn daemon_gone(e: ApiError) -> anyhow::Result<Outcome> {
     match e.code.as_str() {
-        "daemon_stopping" => daemon_stopped(md, args),
-        "protocol_mismatch" => finish(
-            md,
-            &gone(
-                "the clerk was upgraded to a version this wait cannot talk to",
-                "Start the wait again (the new `clerk` on PATH speaks the new protocol).",
-            ),
-        ),
+        "daemon_stopping" => Ok(Outcome::DaemonStopped),
+        "protocol_mismatch" => Ok(Outcome::ProtocolMismatch),
         _ => Err(e.into()),
     }
 }
@@ -551,7 +628,7 @@ fn human(value: &Value) -> String {
 }
 
 /// Acknowledge `notices` (printed and flushed).
-async fn ack(client: &Client, session: &str, notices: &[&Value]) -> anyhow::Result<()> {
+pub(super) async fn ack(client: &Client, session: &str, notices: &[&Value]) -> anyhow::Result<()> {
     let ids: Vec<String> = notices
         .iter()
         .filter_map(|n| n["id"].as_str().map(str::to_owned))

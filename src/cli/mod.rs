@@ -21,6 +21,7 @@ mod output;
 mod render;
 mod views;
 mod wait;
+mod watch;
 
 use std::process::ExitCode;
 

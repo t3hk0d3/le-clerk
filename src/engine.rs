@@ -897,8 +897,9 @@ impl EngineHandle {
         let holder = HolderRef::AgentSession {
             session_id: session_id.clone(),
         };
+        let recheck = host.clone();
         if !self
-            .ask(|reply| Job::AdmitWait(session_id, host, reply))
+            .ask(|reply| Job::AdmitWait(session_id.clone(), host, reply))
             .await?
         {
             return Ok(AgentWait::Ended);
@@ -918,6 +919,15 @@ impl EngineHandle {
             .await;
         self.open_waits
             .extend_if_owner(&key, &arm, tokio::time::Instant::now() + ARM_HOLD);
+        // The session may have moved on during the step (`/clear`): what
+        // arrived since is not for the conversation this process runs now.
+        if matches!(got, Ok(Some(_)))
+            && !self
+                .ask(|reply| Job::AdmitWait(session_id, recheck, reply))
+                .await?
+        {
+            return Ok(AgentWait::Ended);
+        }
         Ok(got
             .map_err(|e| self.announced(e))?
             .map_or(AgentWait::Timeout, AgentWait::Notices))

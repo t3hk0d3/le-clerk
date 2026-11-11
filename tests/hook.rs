@@ -28,9 +28,10 @@ const END_BUDGET: Duration = Duration::from_millis(1500);
 /// The variable Claude Code sets for hook commands.
 const CLAUDE_PID: &str = "CLAUDE_PID";
 /// Every hook event, with its budget.
-const EVENTS: [(&str, Duration); 4] = [
+const EVENTS: [(&str, Duration); 5] = [
     ("session-start", BUDGET),
     ("stop", BUDGET),
+    ("watch", BUDGET),
     ("pre-tool-use", BUDGET),
     ("session-end", END_BUDGET),
 ];
@@ -85,7 +86,7 @@ fn wait_output(mut child: Child) -> Output {
 fn input(event: &str, session: &str, extra: &Value) -> String {
     let name = match event {
         "session-start" => "SessionStart",
-        "stop" => "Stop",
+        "stop" | "watch" => "Stop",
         "pre-tool-use" => "PreToolUse",
         _ => "SessionEnd",
     };
@@ -106,7 +107,7 @@ fn input(event: &str, session: &str, extra: &Value) -> String {
 fn typical(event: &str, session: &str) -> String {
     let extra = match event {
         "session-start" => json!({"source": "resume"}),
-        "stop" => json!({"stop_hook_active": false, "last_assistant_message": "done",
+        "stop" | "watch" => json!({"stop_hook_active": false, "last_assistant_message": "done",
                          "background_tasks": [], "session_crons": []}),
         "pre-tool-use" => json!({"tool_name": "Bash", "tool_input": {"command": "ls"},
                                  "tool_use_id": "toolu_1"}),
@@ -620,6 +621,484 @@ mod cli {
                     assert_eq!(code, Some(6), "{body}");
                     let context = context_of(&pre_tool_use(&env, "s1", &host));
                     assert!(context.contains("arm a clerk wait"), "{context}");
+                }
+            }
+        }
+
+        mod watch {
+            use super::*;
+
+            /// The first line of every wake.
+            const NOT_AN_ERROR: &str = "Le Clerk notice (not an error):";
+
+            /// A running `clerk hook watch`; killed when dropped.
+            struct Watch(Option<Child>);
+
+            impl Watch {
+                fn start(env: &Env, session: &str, host: &Host, active: bool) -> Self {
+                    let doc = input("watch", session, &json!({ "stop_hook_active": active }));
+                    Self::with_input(env, &doc, host)
+                }
+
+                fn with_input(env: &Env, doc: &str, host: &Host) -> Self {
+                    let mut child = Command::new(env!("CARGO_BIN_EXE_clerk"))
+                        .args(["hook", "watch"])
+                        .env("CLERK_HOME", env.home())
+                        .env_remove(SESSION_VAR)
+                        .env(CLAUDE_PID, host.pid().to_string())
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .spawn()
+                        .unwrap();
+                    let mut stdin = child.stdin.take().unwrap();
+                    stdin.write_all(doc.as_bytes()).unwrap();
+                    drop(stdin);
+                    Self(Some(child))
+                }
+
+                fn running(&mut self) -> bool {
+                    self.0.as_mut().unwrap().try_wait().unwrap().is_none()
+                }
+
+                fn pid(&self) -> u32 {
+                    self.0.as_ref().unwrap().id()
+                }
+
+                /// Its output once it exits, which must be within [`PATIENCE`].
+                fn finish(mut self) -> Output {
+                    let mut child = self.0.take().unwrap();
+                    let until = Instant::now() + PATIENCE;
+                    while child.try_wait().unwrap().is_none() {
+                        if Instant::now() > until {
+                            let _ = child.kill();
+                            panic!("the watcher did not exit: {:?}", child.wait_with_output());
+                        }
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    let out = child.wait_with_output().unwrap();
+                    assert!(out.stdout.is_empty(), "stdout: {out:?}");
+                    out
+                }
+            }
+
+            impl Drop for Watch {
+                fn drop(&mut self) {
+                    if let Some(child) = &mut self.0 {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
+                }
+            }
+
+            fn armed(env: &Env, session: &str, host: &Host) -> bool {
+                agent(env, session, host, &["leases", "--mine"]).0["armed"] == true
+            }
+
+            fn until_armed(env: &Env, session: &str, host: &Host) {
+                let until = Instant::now() + PATIENCE;
+                while !armed(env, session, host) {
+                    assert!(Instant::now() < until, "never armed");
+                    thread::sleep(Duration::from_millis(50));
+                }
+            }
+
+            fn assert_quiet(out: &Output) {
+                assert_eq!(out.status.code(), Some(0), "{out:?}");
+                assert!(out.stderr.is_empty(), "{out:?}");
+            }
+
+            /// The wake's text, after checking it is one.
+            fn wake(out: &Output) -> String {
+                assert_eq!(out.status.code(), Some(2), "{out:?}");
+                let text = String::from_utf8(out.stderr.clone()).unwrap();
+                assert!(text.starts_with(NOT_AN_ERROR), "{text}");
+                text
+            }
+
+            fn pre_tool_use(env: &Env, session: &str, host: &Host) -> Output {
+                let doc = typical("pre-tool-use", session);
+                run_hook(env.home(), "pre-tool-use", &doc, Some(host.pid())).0
+            }
+
+            /// `s2` overrides `s1`'s lease on `board/u1`.
+            fn override_it(env: &Env, other: &Host) {
+                let args = ["acquire", "board", "--for", "10m", "--override", "asked"];
+                let (body, code) = agent(env, "s2", other, &args);
+                assert_eq!(code, Some(6), "{body}");
+            }
+
+            /// `rig/r1`, registered by the user.
+            fn seed_rig(env: &Env) {
+                env.ok(&["resource", "create", "rig", "--type", "generic"]);
+                env.ok(&["unit", "add", "rig", "r1", "--key", "k2"]);
+            }
+
+            /// `s2` is queued behind `s1`'s lease on `board/u1`, which is
+            /// released: `s2` has an offer. `s1`'s host and the request id.
+            fn offered_to_s2(env: &Env, other: &Host) -> (Host, String) {
+                let host = Host::spawn();
+                let lease = holds(env, "s1", &host);
+                let (body, code) = agent(env, "s2", other, &["acquire", "board", "--for", "9m"]);
+                assert_eq!(code, Some(6), "{body}");
+                let (done, code) = agent(env, "s1", &host, &["release", &lease]);
+                assert_eq!(code, Some(0), "{done}");
+                (host, body["request_id"].as_str().unwrap().to_owned())
+            }
+
+            #[test]
+            fn on_malformed_input_exits_0_silently() {
+                let env = Env::new();
+                let host = Host::spawn();
+                assert_quiet(&Watch::with_input(&env, "not json", &host).finish());
+            }
+
+            mod on_a_session_holding_nothing_and_queued_for_nothing {
+                use super::*;
+
+                #[test]
+                fn exits_0_without_arming() {
+                    let env = Env::new();
+                    seed(&env);
+                    let host = Host::spawn();
+                    assert_quiet(&Watch::start(&env, "s1", &host, false).finish());
+                    assert!(!armed(&env, "s1", &host));
+                }
+            }
+
+            mod on_stop_hook_active_while_holding_a_lease {
+                use super::*;
+
+                #[test]
+                fn arms_and_keeps_running() {
+                    let env = Env::new();
+                    seed(&env);
+                    let host = Host::spawn();
+                    holds(&env, "s1", &host);
+                    let mut watch = Watch::start(&env, "s1", &host, true);
+                    until_armed(&env, "s1", &host);
+                    thread::sleep(Duration::from_secs(3));
+                    assert!(watch.running());
+                }
+            }
+
+            mod on_another_wait_holding_the_arm {
+                use super::*;
+
+                #[test]
+                fn exits_0_and_the_holder_keeps_running() {
+                    let env = Env::new();
+                    seed(&env);
+                    let host = Host::spawn();
+                    holds(&env, "s1", &host);
+                    let mut first = Watch::start(&env, "s1", &host, false);
+                    until_armed(&env, "s1", &host);
+                    assert_quiet(&Watch::start(&env, "s1", &host, false).finish());
+                    assert!(first.running());
+                }
+            }
+
+            mod on_an_actionable_notice {
+                use super::*;
+
+                fn woken() -> (Env, Host, Output) {
+                    let env = Env::new();
+                    seed(&env);
+                    let (host, other) = (Host::spawn(), Host::spawn());
+                    holds(&env, "s1", &host);
+                    let watch = Watch::start(&env, "s1", &host, false);
+                    until_armed(&env, "s1", &host);
+                    override_it(&env, &other);
+                    let out = watch.finish();
+                    (env, host, out)
+                }
+
+                #[test]
+                fn exits_2_with_the_notice_after_the_not_an_error_line() {
+                    let (_env, _host, out) = woken();
+                    assert!(wake(&out).contains("overridden"), "{out:?}");
+                }
+
+                #[test]
+                fn does_not_ask_the_agent_to_re_arm() {
+                    let (_env, _host, out) = woken();
+                    assert!(!wake(&out).contains("run_in_background"), "{out:?}");
+                }
+
+                #[test]
+                fn acknowledges_the_notice() {
+                    let (env, host, _out) = woken();
+                    assert_eq!(pre_tool_use(&env, "s1", &host).stdout, b"");
+                }
+            }
+
+            mod on_an_offer {
+                use super::*;
+
+                fn woken(usage: &str) -> (Env, Host, Output) {
+                    let env = Env::new();
+                    env.ok(&[
+                        "resource", "create", "board", "--type", "generic", "--usage", usage,
+                    ]);
+                    env.ok(&["unit", "add", "board", "u1", "--key", "k1"]);
+                    let other = Host::spawn();
+                    let _ = offered_to_s2(&env, &other);
+                    let out = Watch::start(&env, "s2", &other, false).finish();
+                    (env, other, out)
+                }
+
+                #[test]
+                fn claims_the_lease() {
+                    let (env, other, _out) = woken("Flash with idf.");
+                    let (mine, _) = agent(&env, "s2", &other, &["leases", "--mine"]);
+                    assert_eq!(mine["leases"][0]["state"], "held", "{mine}");
+                }
+
+                #[test]
+                fn stderr_has_the_lease_and_its_usage() {
+                    let (env, other, out) = woken("Flash with idf.");
+                    let (mine, _) = agent(&env, "s2", &other, &["leases", "--mine"]);
+                    let text = wake(&out);
+                    assert!(
+                        text.contains(mine["leases"][0]["lease_id"].as_str().unwrap()),
+                        "{text}"
+                    );
+                    assert!(text.contains("Flash with idf."), "{text}");
+                }
+
+                mod over_10000_characters {
+                    use super::*;
+
+                    /// Three offers at once, each with the longest usage.
+                    fn huge() -> (Env, Host, Output) {
+                        let env = Env::new();
+                        let (host, other) = (Host::spawn(), Host::spawn());
+                        let usage = "word ".repeat(800);
+                        let mut leases = Vec::new();
+                        for name in ["a", "b", "c"] {
+                            env.ok(&[
+                                "resource", "create", name, "--type", "generic", "--usage", &usage,
+                            ]);
+                            env.ok(&["unit", "add", name, "u", "--key", name]);
+                            let (body, code) =
+                                agent(&env, "s1", &host, &["acquire", name, "--for", "9m"]);
+                            assert_eq!(code, Some(0), "{body}");
+                            leases.push(body["lease_id"].as_str().unwrap().to_owned());
+                            let (body, code) =
+                                agent(&env, "s2", &other, &["acquire", name, "--for", "9m"]);
+                            assert_eq!(code, Some(6), "{body}");
+                        }
+                        for lease in &leases {
+                            let (done, code) = agent(&env, "s1", &host, &["release", lease]);
+                            assert_eq!(code, Some(0), "{done}");
+                        }
+                        let out = Watch::start(&env, "s2", &other, false).finish();
+                        (env, other, out)
+                    }
+
+                    #[test]
+                    fn stderr_is_at_most_10000_characters_and_names_leases_mine() {
+                        let (_env, _other, out) = huge();
+                        let text = wake(&out);
+                        assert!(text.chars().count() <= 10_000, "{}", text.len());
+                        assert!(text.contains("clerk leases --mine"), "{text}");
+                    }
+
+                    #[test]
+                    fn every_notice_is_acknowledged() {
+                        let (env, other, _out) = huge();
+                        assert_eq!(pre_tool_use(&env, "s2", &other).stdout, b"");
+                    }
+                }
+            }
+
+            mod on_an_offer_that_lapsed {
+                use super::*;
+
+                #[test]
+                fn exits_2_saying_the_request_was_dropped() {
+                    let env = Env::new();
+                    let config = env.home().join("config");
+                    fs::create_dir_all(&config).unwrap();
+                    fs::write(config.join("config.toml"), "claim_window = 1\n").unwrap();
+                    seed(&env);
+                    seed_rig(&env);
+                    let other = Host::spawn();
+                    let (body, code) =
+                        agent(&env, "s2", &other, &["acquire", "rig", "--for", "9m"]);
+                    assert_eq!(code, Some(0), "{body}");
+                    let _ = offered_to_s2(&env, &other);
+                    // The offer lapses before the watcher starts.
+                    thread::sleep(Duration::from_secs(4));
+                    let text = wake(&Watch::start(&env, "s2", &other, false).finish());
+                    assert!(text.contains("lapsed"), "{text}");
+                }
+            }
+
+            mod on_only_notices_that_need_no_action {
+                use super::*;
+
+                #[test]
+                fn keeps_running_without_waking() {
+                    let env = Env::new();
+                    seed(&env);
+                    seed_rig(&env);
+                    let host = Host::spawn();
+                    let lease = holds(&env, "s1", &host);
+                    let (body, code) = agent(&env, "s1", &host, &["acquire", "rig", "--for", "9m"]);
+                    assert_eq!(code, Some(0), "{body}");
+                    let mut watch = Watch::start(&env, "s1", &host, false);
+                    until_armed(&env, "s1", &host);
+                    let (done, code) = agent(&env, "s1", &host, &["release", &lease]);
+                    assert_eq!(code, Some(0), "{done}");
+                    thread::sleep(Duration::from_secs(4));
+                    assert!(watch.running());
+                }
+            }
+
+            mod on_the_sessions_last_lease_ending {
+                use super::*;
+
+                #[test]
+                fn exits_0_without_waking() {
+                    let env = Env::new();
+                    seed(&env);
+                    let host = Host::spawn();
+                    let lease = holds(&env, "s1", &host);
+                    let watch = Watch::start(&env, "s1", &host, false);
+                    until_armed(&env, "s1", &host);
+                    let (done, code) = agent(&env, "s1", &host, &["release", &lease]);
+                    assert_eq!(code, Some(0), "{done}");
+                    assert_quiet(&watch.finish());
+                }
+            }
+
+            mod on_the_host_process_exiting {
+                use super::*;
+
+                #[test]
+                fn exits_0() {
+                    let env = Env::new();
+                    seed(&env);
+                    let host = Host::spawn();
+                    holds(&env, "s1", &host);
+                    let watch = Watch::start(&env, "s1", &host, false);
+                    until_armed(&env, "s1", &host);
+                    drop(host);
+                    assert_quiet(&watch.finish());
+                }
+            }
+
+            mod on_the_session_moving_on {
+                use super::*;
+
+                fn moved() -> (Env, Host, Output) {
+                    let env = Env::new();
+                    let config = env.home().join("config");
+                    fs::create_dir_all(&config).unwrap();
+                    fs::write(config.join("config.toml"), "reconnect_grace = 1\n").unwrap();
+                    seed(&env);
+                    seed_rig(&env);
+                    let host = Host::spawn();
+                    holds(&env, "old", &host);
+                    let watch = Watch::start(&env, "old", &host, false);
+                    until_armed(&env, "old", &host);
+                    let doc = input("session-start", "new", &json!({ "source": "clear" }));
+                    run_hook(env.home(), "session-start", &doc, Some(host.pid()));
+                    let out = watch.finish();
+                    (env, host, out)
+                }
+
+                #[test]
+                fn exits_0_without_waking() {
+                    let (_env, _host, out) = moved();
+                    assert_quiet(&out);
+                }
+
+                #[test]
+                fn the_new_session_keeps_the_host() {
+                    let (env, host, _out) = moved();
+                    let (body, code) =
+                        agent(&env, "new", &host, &["acquire", "rig", "--for", "9m"]);
+                    assert_eq!(code, Some(0), "{body}");
+                    thread::sleep(Duration::from_secs(4));
+                    let (mine, _) = agent(&env, "new", &host, &["leases", "--mine"]);
+                    assert_eq!(mine["leases"].as_array().unwrap().len(), 1, "{mine}");
+                }
+            }
+
+            mod on_session_end_for_clear {
+                use super::*;
+
+                #[test]
+                fn exits_0_without_waking() {
+                    let env = Env::new();
+                    seed(&env);
+                    let host = Host::spawn();
+                    holds(&env, "old", &host);
+                    let watch = Watch::start(&env, "old", &host, false);
+                    until_armed(&env, "old", &host);
+                    let end = input("session-end", "old", &json!({ "reason": "clear" }));
+                    run_hook(env.home(), "session-end", &end, Some(host.pid()));
+                    let start = input("session-start", "new", &json!({ "source": "clear" }));
+                    run_hook(env.home(), "session-start", &start, Some(host.pid()));
+                    assert_quiet(&watch.finish());
+                }
+            }
+
+            mod on_sigterm {
+                use super::*;
+
+                #[test]
+                fn gives_up_its_arm_and_exits_0() {
+                    let env = Env::new();
+                    seed(&env);
+                    let host = Host::spawn();
+                    holds(&env, "s1", &host);
+                    let watch = Watch::start(&env, "s1", &host, false);
+                    until_armed(&env, "s1", &host);
+                    let status = Command::new("kill")
+                        .args(["-TERM", &watch.pid().to_string()])
+                        .status()
+                        .unwrap();
+                    assert!(status.success());
+                    assert_quiet(&watch.finish());
+                    assert!(!armed(&env, "s1", &host));
+                }
+            }
+
+            mod on_a_daemon_restart {
+                use super::*;
+
+                #[test]
+                fn keeps_waiting_and_still_wakes() {
+                    let env = Env::new();
+                    seed(&env);
+                    let (host, other) = (Host::spawn(), Host::spawn());
+                    holds(&env, "s1", &host);
+                    let mut watch = Watch::start(&env, "s1", &host, false);
+                    until_armed(&env, "s1", &host);
+                    env.ok(&["daemon", "restart"]);
+                    until_armed(&env, "s1", &host);
+                    assert!(watch.running());
+                    override_it(&env, &other);
+                    assert!(wake(&watch.finish()).contains("overridden"));
+                }
+            }
+
+            mod on_a_deliberate_daemon_stop {
+                use super::*;
+
+                #[test]
+                fn exits_0_without_waking() {
+                    let env = Env::new();
+                    seed(&env);
+                    let host = Host::spawn();
+                    holds(&env, "s1", &host);
+                    let watch = Watch::start(&env, "s1", &host, false);
+                    until_armed(&env, "s1", &host);
+                    env.ok(&["daemon", "stop"]);
+                    assert_quiet(&watch.finish());
                 }
             }
         }

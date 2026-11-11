@@ -21,6 +21,7 @@
 //! - stop: a block decision telling the agent to start `clerk wait`, when
 //!   the session holds a live lease or a queued request, has no open wait,
 //!   and `stop_hook_active` is false.
+//! - watch: see `watch.rs`; the one hook that runs on in the background.
 //! - pre-tool-use (not inside a subagent, whose input has `agent_id`): the
 //!   session's pending notices that no hook has shown yet and that still
 //!   ask something of the agent, as `additionalContext` (at most
@@ -48,11 +49,11 @@ use serde_json::{Value, json};
 use super::caller;
 
 /// Claude Code's budget for session-start, stop and pre-tool-use hooks.
-const BUDGET: Duration = Duration::from_secs(2);
+pub(super) const BUDGET: Duration = Duration::from_secs(2);
 /// Claude Code's budget for session-end hooks.
 const END_BUDGET: Duration = Duration::from_millis(1500);
 /// Kept back from the budget for process start-up, exit and output.
-const MARGIN: Duration = Duration::from_millis(300);
+pub(super) const MARGIN: Duration = Duration::from_millis(300);
 /// The longest a session-end RPC may take.
 const END_RPC_LIMIT: Duration = Duration::from_secs(1);
 /// The most hook input read; more is malformed input.
@@ -71,6 +72,8 @@ pub enum Event {
     SessionStart,
     /// `Stop`.
     Stop,
+    /// `Stop`, run in the background: wakes the session (see `watch.rs`).
+    Watch,
     /// `PreToolUse`.
     PreToolUse,
     /// `SessionEnd`.
@@ -90,8 +93,8 @@ impl Event {
 /// The fields of Claude Code's hook input the hooks use; the others are
 /// ignored.
 #[derive(Debug, Deserialize)]
-struct HookInput {
-    session_id: String,
+pub(super) struct HookInput {
+    pub(super) session_id: String,
     /// `SessionStart`.
     #[serde(default)]
     source: Option<String>,
@@ -109,6 +112,9 @@ struct HookInput {
 /// Run the hook; always exit 0. Only the hook's documented output reaches
 /// stdout, and only when everything succeeded in time.
 pub fn main(event: Event) -> ExitCode {
+    if event == Event::Watch {
+        return super::watch::main();
+    }
     // Run by something other than an agent (no Claude Code variables):
     // nothing to do, and the daemon is not asked.
     if !agent_detected(|k| std::env::var_os(k)) {
@@ -126,7 +132,7 @@ pub fn main(event: Event) -> ExitCode {
 /// Whether an agent runs the hook: Claude Code, which sets
 /// `CLAUDE_CODE_SESSION_ID` or `CLAUDE_PID` for hook commands, is the only
 /// agent so far.
-fn agent_detected(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+pub(super) fn agent_detected(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
     [caller::SESSION_VAR, caller::PID_VAR]
         .iter()
         .any(|k| var(k).is_some_and(|v| !v.is_empty()))
@@ -157,7 +163,7 @@ fn run(event: Event, deadline: Instant) -> anyhow::Result<Option<Value>> {
 }
 
 /// Read and parse one hook input document from stdin, by `deadline`.
-fn read_input(deadline: Instant) -> anyhow::Result<HookInput> {
+pub(super) fn read_input(deadline: Instant) -> anyhow::Result<HookInput> {
     let (tx, rx) = mpsc::channel();
     // The reader is abandoned if stdin never ends; the process exits
     // without it.
@@ -195,6 +201,8 @@ impl Hook {
         match event {
             Event::SessionStart => self.session_start().await,
             Event::Stop => self.stop().await,
+            // Handled in `main`.
+            Event::Watch => Ok(None),
             Event::PreToolUse => self.pre_tool_use().await,
             Event::SessionEnd => self.session_end().await,
         }

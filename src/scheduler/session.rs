@@ -50,7 +50,7 @@ use serde_json::json;
 use crate::model::{Caller, EndCause, HolderRef, Host};
 use crate::scheduler::liveness::{HolderEnded, host_alive};
 use crate::scheduler::{Scheduler, SchedulerError, clerk_actor};
-use crate::store::{Store, StoreError, Tx, audit, leases, sessions as host_store};
+use crate::store::{Store, StoreError, Tx, audit, leases, notices, sessions as host_store};
 
 /// What [`Sessions::report`] did besides recording the host.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -424,13 +424,16 @@ impl Sessions {
             "session_ended",
             &json!({ "session": session_id, "reason": reason }),
         )?;
+        let holder = HolderRef::AgentSession {
+            session_id: session_id.to_owned(),
+        };
+        // The conversation is over: nothing is left to tell it, and a watcher
+        // still running must not wake the next one with it.
+        notices::discard_pending(tx, &holder, sched.now())?;
         self.forget(tx, session_id)?;
         if let Some(host) = host
             && !ended.leases.is_empty()
         {
-            let holder = HolderRef::AgentSession {
-                session_id: session_id.to_owned(),
-            };
             let who = Caller {
                 holder,
                 project: None,

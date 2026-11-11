@@ -389,6 +389,18 @@ pub fn ack(
     )?)
 }
 
+/// Mark every undelivered notice of `holder` delivered at `now_ms`: its
+/// conversation is over. Returns how many.
+///
+/// # Errors
+/// A storage failure.
+pub fn discard_pending(tx: &Tx, holder: &HolderRef, now_ms: i64) -> Result<usize, StoreError> {
+    Ok(tx.conn().execute(
+        "UPDATE notices SET delivered_at = ?2 WHERE holder = ?1 AND delivered_at IS NULL",
+        rusqlite::params![serde_json::to_string(holder)?, now_ms],
+    )?)
+}
+
 /// Undelivered notices of `holder` that no hook has shown yet and that are
 /// worth showing (neither [`obsolete`] nor [`needs_no_action`]), oldest
 /// first, changing nothing: a wait still gets what is left out here. Showing
