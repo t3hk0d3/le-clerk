@@ -95,8 +95,8 @@ cleanup (or abandoned the unit). Check the unit's state before you use it.
 - `clerk acquire <resource>/<unit> --held-by 4242 --purpose "48h soak"`
   leases straight to a running process; `clerk hand <lease> --pid 4242`
   gives a lease you hold to one. Start the bench first. A container's pid is
-  `docker inspect -f '{{.State.Pid}}' <name>`. Kernel threads and pid 1 are
-  refused.
+  `docker inspect -f '{{.State.Pid}}' <name>`. Kernel threads, pid 1, your
+  own Claude Code process and another agent's processes are refused.
 - The lease follows the process: it never expires or passes on while the
   process runs, even past its end with someone waiting (they see "held by a
   running process"). When it exits the lease ends, unconfirmed, and the unit

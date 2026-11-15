@@ -114,8 +114,9 @@ s), and the grant says "1h (default)". Declare an honest duration anyway.
   (`holder_gone`), when the process exits or its pid is reused. It is never
   interruptible (`--held-by` with `--interruptible` is a usage error;
   `hand` turns it off and says so), `attach` on it is refused, a borrowed
-  lease cannot be handed, and pid 1, the daemon and kernel threads are
-  refused (`invalid_pid`). The handing session gets the notices while it is
+  lease cannot be handed, and pid 1, the daemon, kernel threads, an
+  agent's own Claude Code process and a process of another running agent
+  session are refused (`invalid_pid`, saying why). The handing session gets the notices while it is
   alive. The user, the handing session and any agent session of the lease's
   project may release, extend or note it; others need `--override`.
 - **`--interruptible`** (on `acquire` and `run`) is for agent sessions only;

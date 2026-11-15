@@ -544,12 +544,9 @@ pub enum SchedulerError {
     /// The lease is not in a state that allows this.
     #[error("the lease {}, which does not allow that", state_in_words(*state))]
     BadState { state: LeaseState },
-    /// A pid that cannot hold a lease.
-    #[error(
-        "pid {pid} cannot hold a lease: it must name a running process other than pid 1 and the \
-         clerk daemon"
-    )]
-    InvalidPid { pid: u32 },
+    /// A pid that cannot hold a lease, and why.
+    #[error("pid {pid} cannot hold a lease: {why}")]
+    InvalidPid { pid: u32, why: &'static str },
     /// A borrower's lease handed to a process: its lender takes the unit
     /// back on a reclaim, which would end it under the running process.
     #[error(
@@ -593,7 +590,7 @@ impl ErrorCode for SchedulerError {
             SchedulerError::BorrowerNotOverrun { due_at } => Some(json!({ "due_at": due_at })),
             SchedulerError::ExtendNotLater { ends_at } => Some(json!({ "ends_at": ends_at })),
             SchedulerError::NotYours { holder_kind } => Some(json!({ "holder_kind": holder_kind })),
-            SchedulerError::InvalidPid { pid } => Some(json!({ "pid": pid })),
+            SchedulerError::InvalidPid { pid, .. } => Some(json!({ "pid": pid })),
             _ => None,
         }
     }
@@ -1324,7 +1321,10 @@ impl Scheduler {
         };
         let row = inventory_sql::find_visible(tx, who.project.as_ref(), resource_id)?
             .ok_or(SchedulerError::NotFound)?;
-        let process = req.held_by.map(hand::process_holder).transpose()?;
+        let process = req
+            .held_by
+            .map(|pid| hand::bench_holder(tx, who, pid))
+            .transpose()?;
         let mut cache = HealthCache::new();
         self.dispatch_with(tx, &mut cache, self.now())?;
         // Loaded after dispatch, which may remove retiring units or move

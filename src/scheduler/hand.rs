@@ -14,6 +14,7 @@
 use serde::Serialize;
 use serde_json::json;
 
+use crate::health;
 use crate::model::{Caller, HolderRef, Host, LeaseId, LeaseState};
 use crate::scheduler::liveness;
 use crate::scheduler::{Lease, Scheduler, SchedulerError, notify};
@@ -38,6 +39,15 @@ pub struct Handed {
     pub interruptible_turned_off: bool,
 }
 
+/// Why a pid that names no process able to hold a lease is refused.
+const NOT_A_PROCESS: &str = "it must name a running process other than pid 1 and the clerk daemon";
+/// Why the caller's own Claude Code process is refused.
+const OWN_HOST: &str = "it is your own Claude Code process, so the lease would never end while \
+                        your session runs; give the pid of the bench";
+/// Why a process of another agent session is refused.
+const OTHER_SESSION: &str = "it belongs to another agent session, which may stop it at any \
+                             time; give the pid of a bench of your own";
+
 /// The holder for running process `pid`: its pid, start time and this
 /// boot, so a reused pid is never taken for it.
 ///
@@ -45,17 +55,51 @@ pub struct Handed {
 /// [`SchedulerError::InvalidPid`] for pid 0 or 1, the daemon's own pid, a
 /// kernel thread, or a pid that names no running process.
 pub fn process_holder(pid: u32) -> Result<HolderRef, SchedulerError> {
+    let invalid = SchedulerError::InvalidPid {
+        pid,
+        why: NOT_A_PROCESS,
+    };
     if pid <= 1 || pid == std::process::id() || liveness::is_kernel_thread(pid) {
-        return Err(SchedulerError::InvalidPid { pid });
+        return Err(invalid);
     }
     let start_time = liveness::start_time(pid)
         .filter(|start| liveness::process_alive(pid, *start))
-        .ok_or(SchedulerError::InvalidPid { pid })?;
+        .ok_or(invalid)?;
     Ok(HolderRef::CliProcess {
         pid,
         start_time,
         boot_id: liveness::boot_id(),
     })
+}
+
+/// The holder for `who`'s bench, running process `pid`, as
+/// [`process_holder`]. An agent session may not give a lease to its own
+/// Claude Code process (it would last as long as the session) nor to a
+/// process of another running agent session (its host, or one descending
+/// from it).
+///
+/// # Errors
+/// [`SchedulerError::InvalidPid`] as [`process_holder`], and for those.
+pub(super) fn bench_holder(tx: &Tx, who: &Caller, pid: u32) -> Result<HolderRef, SchedulerError> {
+    let holder = process_holder(pid)?;
+    let HolderRef::AgentSession { session_id: mine } = &who.holder else {
+        return Ok(holder);
+    };
+    for (session, host) in host_store::hosts(tx)? {
+        if !liveness::host_alive(&host) {
+            continue;
+        }
+        if session == *mine && host.pid == pid {
+            return Err(SchedulerError::InvalidPid { pid, why: OWN_HOST });
+        }
+        if session != *mine && health::descends_from(pid, &host) {
+            return Err(SchedulerError::InvalidPid {
+                pid,
+                why: OTHER_SESSION,
+            });
+        }
+    }
+    Ok(holder)
 }
 
 /// Whether `lease` is held by a process it was handed to.
@@ -151,7 +195,7 @@ impl Scheduler {
     /// gives no override reason; [`SchedulerError::BadState`] unless held;
     /// [`SchedulerError::Borrowed`] for a borrower's lease, which goes back
     /// to its lender on a reclaim whatever its holder does;
-    /// [`SchedulerError::InvalidPid`] as [`process_holder`].
+    /// [`SchedulerError::InvalidPid`] as [`bench_holder`].
     pub fn hand(
         &self,
         tx: &Tx,
@@ -174,7 +218,7 @@ impl Scheduler {
         if lease.paused_for_lease.is_some() {
             return Err(SchedulerError::Borrowed);
         }
-        let holder = process_holder(pid)?;
+        let holder = bench_holder(tx, who, pid)?;
         let interruptible_turned_off = lease.interruptible;
         if interruptible_turned_off {
             // Closed while its holder is still the one a pending yield ask

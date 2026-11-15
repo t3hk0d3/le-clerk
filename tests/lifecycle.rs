@@ -2150,6 +2150,16 @@ mod process_held {
             self.with_tx(|tx| leclerk::store::sessions::add_host(tx, session, &host, T0).unwrap());
         }
 
+        /// Record `bench`'s process as `session`'s running host.
+        fn hosted_by(&mut self, session: &str, bench: &Bench) {
+            let host = Host {
+                pid: bench.pid(),
+                start_time: liveness::start_time(bench.pid()).unwrap(),
+                boot_id: liveness::boot_id(),
+            };
+            self.with_tx(|tx| leclerk::store::sessions::add_host(tx, session, &host, T0).unwrap());
+        }
+
         fn dispatch(&mut self) {
             self.store.tx(|tx| self.sched.dispatch(tx)).unwrap();
         }
@@ -2337,6 +2347,51 @@ mod process_held {
             }
         }
 
+        /// A lease held by the agent's own Claude Code process would never
+        /// end while the session runs.
+        mod on_the_callers_own_host {
+            use super::*;
+
+            #[test]
+            fn refuses_with_invalid_pid_saying_why() {
+                let mut f = fixture();
+                let lease = held_by(&mut f, &s1(), false);
+                let host = Bench::spawn();
+                f.hosted_by("s1", &host);
+                let e = f.hand(&s1(), &lease, host.pid()).unwrap_err();
+                assert_eq!(e.code(), "invalid_pid");
+                assert!(
+                    e.to_string().contains("your own Claude Code process"),
+                    "{e}"
+                );
+            }
+
+            #[test]
+            fn leaves_the_lease_with_its_holder() {
+                let mut f = fixture();
+                let lease = held_by(&mut f, &s1(), false);
+                let host = Bench::spawn();
+                f.hosted_by("s1", &host);
+                f.hand(&s1(), &lease, host.pid()).unwrap_err();
+                assert_eq!(f.holder_of(&lease), s1().holder);
+            }
+        }
+
+        mod on_a_process_of_another_running_session {
+            use super::*;
+
+            #[test]
+            fn refuses_with_invalid_pid_saying_why() {
+                let mut f = fixture();
+                let lease = held_by(&mut f, &s1(), false);
+                let other = Bench::spawn();
+                f.hosted_by("s2", &other);
+                let e = f.hand(&s1(), &lease, other.pid()).unwrap_err();
+                assert_eq!(e.code(), "invalid_pid");
+                assert!(e.to_string().contains("another agent session"), "{e}");
+            }
+        }
+
         mod on_a_kernel_thread {
             use super::*;
 
@@ -2521,6 +2576,45 @@ mod process_held {
                     .tx(|tx| f.sched.acquire(tx, &s1(), held_by_req(u32::MAX - 1)))
                     .unwrap_err();
                 assert_eq!(e.code(), "invalid_pid");
+            }
+        }
+
+        mod on_the_callers_own_host {
+            use super::*;
+
+            #[test]
+            fn refuses_with_invalid_pid_saying_why() {
+                let mut f = fixture();
+                f.seed("board", &["u1"]);
+                let host = Bench::spawn();
+                f.hosted_by("s1", &host);
+                let e = f
+                    .store
+                    .tx(|tx| f.sched.acquire(tx, &s1(), held_by_req(host.pid())))
+                    .unwrap_err();
+                assert_eq!(e.code(), "invalid_pid");
+                assert!(
+                    e.to_string().contains("your own Claude Code process"),
+                    "{e}"
+                );
+            }
+        }
+
+        mod on_a_process_of_another_running_session {
+            use super::*;
+
+            #[test]
+            fn refuses_with_invalid_pid_saying_why() {
+                let mut f = fixture();
+                f.seed("board", &["u1"]);
+                let other = Bench::spawn();
+                f.hosted_by("s2", &other);
+                let e = f
+                    .store
+                    .tx(|tx| f.sched.acquire(tx, &s1(), held_by_req(other.pid())))
+                    .unwrap_err();
+                assert_eq!(e.code(), "invalid_pid");
+                assert!(e.to_string().contains("another agent session"), "{e}");
             }
         }
     }
