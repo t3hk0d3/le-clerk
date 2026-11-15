@@ -36,6 +36,8 @@ The single styleguide for this project. Every task and plan follows it.
   - `IdError::Invalid` is `invalid_id`, as `Invalid` alone would say nothing
     on the wire.
   - `ScopeError::Git` is `git_failed`.
+  - `SchedulerError::Borrowed` is `bad_state`: a borrower's lease is in a
+    state that does not allow handing it to a process.
   A new exception goes in this list.
 
 ## Time

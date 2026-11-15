@@ -2294,6 +2294,85 @@ mod process_held {
             }
         }
 
+        /// A borrower's lease goes back to the lender on its reclaim, which
+        /// would end it under a running process.
+        mod on_a_borrowed_lease {
+            use super::*;
+
+            /// `a` holds `board/u1` interruptibly; `b` (high) asks, `a`
+            /// yields and `b` claims the lent unit. Returns `b`'s lease.
+            fn borrowed(f: &mut Fixture) -> LeaseId {
+                let mut lender = req("board", 10 * MIN, Priority::Normal, "lender");
+                lender.interruptible = true;
+                f.seed("board", &["u1"]);
+                let paused = f.grant(&caller("a"), lender).lease_id;
+                f.queue(
+                    &caller("b"),
+                    req("board", 5 * MIN, Priority::High, "borrower"),
+                );
+                f.confirm(&caller("a"), &paused, Confirm::Yielded).unwrap();
+                let lent = f.offered_lease(&holder("b"));
+                f.claim(&caller("b"), &lent);
+                lent
+            }
+
+            #[test]
+            fn refuses_with_bad_state() {
+                let mut f = fixture();
+                let lent = borrowed(&mut f);
+                let bench = Bench::spawn();
+                let e = f.hand(&caller("b"), &lent, bench.pid()).unwrap_err();
+                assert_eq!(e.code(), "bad_state");
+                assert!(e.to_string().contains("borrowed"), "{e}");
+            }
+
+            #[test]
+            fn leaves_the_lease_with_its_holder() {
+                let mut f = fixture();
+                let lent = borrowed(&mut f);
+                let bench = Bench::spawn();
+                f.hand(&caller("b"), &lent, bench.pid()).unwrap_err();
+                assert_eq!(f.holder_of(&lent), holder("b"));
+                assert_eq!(f.handed_by(&lent), None);
+            }
+        }
+
+        mod on_a_kernel_thread {
+            use super::*;
+
+            /// A kernel thread: a child of `kthreadd` (pid 2).
+            fn kernel_thread() -> Option<u32> {
+                std::fs::read_dir("/proc").ok()?.flatten().find_map(|e| {
+                    let pid: u32 = e.file_name().to_str()?.parse().ok()?;
+                    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+                    let rest = &stat[stat.rfind(')')? + 1..];
+                    (rest.split_whitespace().nth(1)? == "2").then_some(pid)
+                })
+            }
+
+            #[test]
+            fn refuses_with_invalid_pid() {
+                let Some(pid) = kernel_thread() else {
+                    return; // No kernel threads visible here.
+                };
+                let mut f = fixture();
+                let lease = held_by(&mut f, &s1(), false);
+                let e = f.hand(&s1(), &lease, pid).unwrap_err();
+                assert_eq!(e.code(), "invalid_pid");
+            }
+
+            #[test]
+            fn kthreadd_itself_is_refused() {
+                if !std::path::Path::new("/proc/2/stat").exists() {
+                    return;
+                }
+                let mut f = fixture();
+                let lease = held_by(&mut f, &s1(), false);
+                let e = f.hand(&s1(), &lease, 2).unwrap_err();
+                assert_eq!(e.code(), "invalid_pid");
+            }
+        }
+
         mod on_someone_elses_lease {
             use super::*;
 

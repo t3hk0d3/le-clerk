@@ -9851,6 +9851,29 @@ mod cli {
                 assert!(summary.contains(&format!("pid {}", bench.0)), "{summary}");
             }
 
+            /// The process the lease is for may have the device open
+            /// already: it does not block its own lease.
+            #[test]
+            fn a_device_the_process_has_open_is_granted() {
+                let env = Env::new();
+                let path = env.home().join("tty-u1");
+                fs::write(&path, b"").unwrap();
+                env.ok(&["resource", "create", "dev", "--type", "device"]);
+                env.ok(&["unit", "add", "dev", "u1", "--path", path.to_str().unwrap()]);
+                let bench = Orphan::open(&path);
+                let dir = env.dir("alpha");
+                let body = json_of(env.agent("sess-1", &dir).args([
+                    "acquire",
+                    "dev/u1",
+                    "--for",
+                    "10m",
+                    "--held-by",
+                    &bench.0.to_string(),
+                ]));
+                assert_eq!(body["outcome"], "granted", "{body}");
+                assert_eq!(body["held_by"]["pid"], bench.0, "{body}");
+            }
+
             #[test]
             fn with_interruptible_is_a_usage_error() {
                 let env = Env::new();
@@ -9967,6 +9990,45 @@ mod cli {
                 );
                 assert_eq!(body["outcome"], "granted", "{body}");
                 assert_eq!(body["own_openers"][0]["pid"], bench.0, "{body}");
+            }
+        }
+
+        mod attach {
+            use super::*;
+
+            /// The live view cannot follow a process-held lease: its Ctrl+C
+            /// would release it under the running bench.
+            #[test]
+            fn the_user_is_refused_with_bad_state() {
+                let env = Env::new();
+                let (_body, lease, _bench) = handed(&env, false);
+                let error = error_of(env.cmd().args(["--json", "attach", &lease]), 4);
+                assert_eq!(error["code"], "bad_state", "{error}");
+                let message = error["message"].as_str().unwrap();
+                assert!(message.contains("clerk release"), "{message}");
+            }
+
+            #[test]
+            fn the_handing_session_is_refused_with_bad_state() {
+                let env = Env::new();
+                let (_body, lease, _bench) = handed(&env, false);
+                let dir = env.dir("alpha");
+                let error = error_of(env.agent("sess-1", &dir).args(["attach", &lease]), 4);
+                assert_eq!(error["code"], "bad_state", "{error}");
+            }
+
+            #[test]
+            fn the_lease_stays_with_the_process() {
+                let env = Env::new();
+                let (_body, lease, bench) = handed(&env, false);
+                env.cmd()
+                    .args(["--json", "attach", &lease])
+                    .assert()
+                    .code(4);
+                let status = env.ok(&["status"]);
+                let o = &status["resources"][0]["units"][0]["occupancy"];
+                assert_eq!(o["lease_id"], lease.as_str(), "{status}");
+                assert_eq!(o["holder"]["pid"], bench.0, "{status}");
             }
         }
 

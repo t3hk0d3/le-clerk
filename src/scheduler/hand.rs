@@ -41,10 +41,10 @@ pub struct Handed {
 /// boot, so a reused pid is never taken for it.
 ///
 /// # Errors
-/// [`SchedulerError::InvalidPid`] for pid 0 or 1, the daemon's own pid, or
-/// a pid that names no running process.
+/// [`SchedulerError::InvalidPid`] for pid 0 or 1, the daemon's own pid, a
+/// kernel thread, or a pid that names no running process.
 pub fn process_holder(pid: u32) -> Result<HolderRef, SchedulerError> {
-    if pid <= 1 || pid == std::process::id() {
+    if pid <= 1 || pid == std::process::id() || liveness::is_kernel_thread(pid) {
         return Err(SchedulerError::InvalidPid { pid });
     }
     let start_time = liveness::start_time(pid)
@@ -146,6 +146,8 @@ impl Scheduler {
     /// [`SchedulerError::NotFound`]; [`SchedulerError::NotHolder`] when the
     /// caller may not manage the lease ([`Scheduler::may_manage`]) and
     /// gives no override reason; [`SchedulerError::BadState`] unless held;
+    /// [`SchedulerError::Borrowed`] for a borrower's lease, which goes back
+    /// to its lender on a reclaim whatever its holder does;
     /// [`SchedulerError::InvalidPid`] as [`process_holder`].
     pub fn hand(
         &self,
@@ -164,6 +166,9 @@ impl Scheduler {
         }
         if lease.state != LeaseState::Held {
             return Err(SchedulerError::BadState { state: lease.state });
+        }
+        if lease.paused_for_lease.is_some() {
+            return Err(SchedulerError::Borrowed);
         }
         let holder = process_holder(pid)?;
         let interruptible_turned_off = lease.interruptible;

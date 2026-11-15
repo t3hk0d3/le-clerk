@@ -54,6 +54,28 @@ pub fn start_time(pid: u32) -> Option<u64> {
     read_stat(pid).map(|(_, start)| start)
 }
 
+/// `PF_KTHREAD` in the flags of `/proc/<pid>/stat`.
+const PF_KTHREAD: u64 = 0x0020_0000;
+
+/// Whether the text of a `/proc/<pid>/stat` file is a kernel thread's
+/// (`PF_KTHREAD` in its flags, field 9); `None` when it cannot be parsed.
+fn kernel_thread_from_stat(stat: &str) -> Option<bool> {
+    let rest = &stat[stat.rfind(')')? + 1..];
+    // Fields 3 (state) to 8 lie before the flags.
+    let flags: u64 = rest.split_whitespace().nth(6)?.parse().ok()?;
+    Some(flags & PF_KTHREAD != 0)
+}
+
+/// Whether process `pid` is a kernel thread; false when its stat cannot
+/// be read.
+#[must_use]
+pub fn is_kernel_thread(pid: u32) -> bool {
+    fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|s| kernel_thread_from_stat(&s))
+        .unwrap_or(false)
+}
+
 /// The command name of process `pid` (`/proc/<pid>/comm`), or `None` when
 /// it cannot be read.
 #[must_use]
@@ -286,6 +308,28 @@ mod tests {
         assert_eq!(start_from_stat("1234 (sleep) S 1 2 3"), None);
         assert_eq!(start_from_stat("1234 (sleep) S x"), None);
         assert_eq!(start_from_stat(&stat_with_comm("sleep")), Some(22));
+    }
+
+    /// A stat line whose flags (field 9) are `flags`.
+    fn stat_with_flags(flags: u32) -> String {
+        format!("1234 (kworker/0:1) I 2 0 0 0 -1 {flags} 0 0 0 0 0 0 0 0 20 0 1 0 22 0 0")
+    }
+
+    #[test]
+    fn a_kernel_threads_stat_says_so() {
+        assert_eq!(
+            kernel_thread_from_stat(&stat_with_flags(0x0020_8040)),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn a_user_process_stat_is_no_kernel_thread() {
+        assert_eq!(
+            kernel_thread_from_stat(&stat_with_flags(0x0040_0100)),
+            Some(false)
+        );
+        assert_eq!(kernel_thread_from_stat("garbage"), None);
     }
 
     #[test]

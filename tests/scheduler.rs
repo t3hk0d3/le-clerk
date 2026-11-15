@@ -2924,6 +2924,31 @@ mod health_context {
         }
     }
 
+    /// `--held-by`: the process the lease is for may have the unit open
+    /// already.
+    mod on_a_request_held_by_a_process {
+        use super::*;
+
+        #[test]
+        fn checks_with_that_process_among_the_benches() {
+            let mut f = not_open_board();
+            let mut bench = std::process::Command::new("sleep")
+                .arg("1000")
+                .spawn()
+                .unwrap();
+            let pid = bench.id();
+            let started = leclerk::scheduler::liveness::start_time(pid).unwrap();
+            let mut r = req(on("board"), MIN, Priority::Normal, "a");
+            r.held_by = Some(pid);
+            f.grant(&caller("a"), r);
+            let _ = bench.kill();
+            let _ = bench.wait();
+            let benches = &f.contexts()[0].benches;
+            assert_eq!(benches.len(), 1, "{benches:?}");
+            assert_eq!((benches[0].pid, benches[0].start_time), (pid, started));
+        }
+    }
+
     mod on_a_persons_request {
         use super::*;
 

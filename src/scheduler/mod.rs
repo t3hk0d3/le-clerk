@@ -550,6 +550,13 @@ pub enum SchedulerError {
          clerk daemon"
     )]
     InvalidPid { pid: u32 },
+    /// A borrower's lease handed to a process: its lender takes the unit
+    /// back on a reclaim, which would end it under the running process.
+    #[error(
+        "this lease is a borrowed unit, which goes back to its lender when reclaimed, so it \
+         cannot follow a process; acquire a unit of your own for the bench"
+    )]
+    Borrowed,
     /// A note is too long.
     #[error(transparent)]
     Text(#[from] TextError),
@@ -571,7 +578,7 @@ impl ErrorCode for SchedulerError {
             SchedulerError::Retiring => "retiring",
             SchedulerError::NoUnits => "no_units",
             SchedulerError::BorrowerNotOverrun { .. } => "borrower_not_overrun",
-            SchedulerError::BadState { .. } => "bad_state",
+            SchedulerError::BadState { .. } | SchedulerError::Borrowed => "bad_state",
             SchedulerError::InvalidPid { .. } => "invalid_pid",
             SchedulerError::Text(e) => e.code(),
             SchedulerError::Store(e) => e.code(),
@@ -1364,7 +1371,11 @@ impl Scheduler {
         if pinned.is_some_and(|u| u.retiring) || (pinned.is_none() && all_retiring) {
             return Err(SchedulerError::Retiring);
         }
-        let ctx = dispatch::health_context(tx, &who.holder)?;
+        let mut ctx = dispatch::health_context(tx, &who.holder)?;
+        // The process the lease is for may have the unit open already.
+        if let Some(bench) = process.as_ref().and_then(hand::as_host) {
+            ctx.benches.push(bench);
+        }
         let ask = Ask {
             holder: &who.holder,
             project: who.project.as_ref(),

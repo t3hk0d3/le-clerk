@@ -127,8 +127,9 @@ pub struct AcquireArgs {
     #[arg(long)]
     skip_checks: bool,
     /// Lease it straight to this running process (a bench or container, by
-    /// its host pid), which holds it until it exits. Granted at once or
-    /// not at all: a request that queues is yours, to `clerk hand` later.
+    /// its host pid), which holds it until it exits. Only a grant made at
+    /// once goes to the process: a request that queues is yours, and you
+    /// `clerk hand` the lease to it once you hold it.
     #[arg(long, value_name = "PID", conflicts_with = "wait")]
     held_by: Option<u32>,
 }
@@ -295,6 +296,26 @@ pub async fn acquire(ctx: &Ctx, args: AcquireArgs) -> anyhow::Result<()> {
     ctx.out.emit(&View::new(lease, granted_text))
 }
 
+/// The refusal to attach to `lease` (`view`) when a process holds it and
+/// the caller is not that process: the view's Ctrl+C would release it under
+/// the running bench, and the bench's notices never reach the view.
+fn process_held_attach(view: &Value, caller: &Caller, lease: &str) -> Option<ApiError> {
+    let holder: HolderRef = serde_json::from_value(view["holder"].clone()).ok()?;
+    if !matches!(holder, HolderRef::CliProcess { .. }) || holder == caller.holder {
+        return None;
+    }
+    Some(ApiError {
+        code: "bad_state".to_owned(),
+        message: format!(
+            "Lease {lease} is held by process pid {}, which the live view cannot follow: \
+             `clerk status` shows it, `clerk extend {lease} --for <d>` moves its end and \
+             `clerk release {lease}` ends it once the bench is done.",
+            view["holder"]["pid"]
+        ),
+        details: None,
+    })
+}
+
 /// A queued answer, which names only the request, with what was asked for,
 /// so that it reads on its own.
 fn with_target(mut outcome: Value, target: &Value) -> Value {
@@ -350,6 +371,9 @@ pub async fn attach(ctx: &Ctx, lease: String) -> anyhow::Result<()> {
         .await?;
     if view["state"] == "ended" {
         return Err(no_live_lease(&lease).into());
+    }
+    if let Some(refused) = process_held_attach(&view, &caller, &lease) {
+        return Err(refused.into());
     }
     if !std::io::stdin().is_terminal() {
         // An offer waiting to be claimed is claimed now.

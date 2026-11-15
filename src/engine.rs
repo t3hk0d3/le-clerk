@@ -258,7 +258,8 @@ impl From<SchedulerError> for ApiError {
             | SchedulerError::Retiring
             | SchedulerError::NoUnits
             | SchedulerError::BorrowerNotOverrun { .. }
-            | SchedulerError::BadState { .. } => ErrorKind::Conflict,
+            | SchedulerError::BadState { .. }
+            | SchedulerError::Borrowed => ErrorKind::Conflict,
             SchedulerError::ExtendNotLater { .. }
             | SchedulerError::Text(_)
             | SchedulerError::InvalidPid { .. } => ErrorKind::Invalid,
