@@ -142,6 +142,10 @@ enum Command {
         /// `clerk confirm <lease> clean` ends it.
         #[arg(long, conflicts_with = "force")]
         cleanup: bool,
+        /// The state you leave the unit in, for whoever holds it next (up
+        /// to 500 characters; an empty text clears the unit's note).
+        #[arg(long, conflicts_with = "force")]
+        note: Option<String>,
     },
     /// The resource types, their settings, health checks and usage
     /// placeholders.
@@ -154,6 +158,11 @@ enum Command {
         /// clean or yielded.
         #[arg(value_enum)]
         how: agent::How,
+        /// With `clean`: the state you leave the unit in, for whoever
+        /// holds it next (up to 500 characters; an empty text clears the
+        /// unit's note).
+        #[arg(long)]
+        note: Option<String>,
     },
     /// Open (`on`) or close (`off`) a lease to interruption by more urgent
     /// requests (agent sessions).
@@ -494,9 +503,16 @@ async fn dispatch(ctx: &Ctx, command: Command) -> anyhow::Result<()> {
             yes,
             ..
         } => admin::force_release(ctx, lease, yes).await,
-        Command::Release { lease, cleanup, .. } => lease::release(ctx, lease, cleanup).await,
+        Command::Release {
+            lease,
+            cleanup,
+            note,
+            ..
+        } => lease::release(ctx, lease, cleanup, note).await,
         Command::Types => agent::types(ctx),
-        Command::Confirm { lease, how } => agent::confirm(ctx, &lease, how).await,
+        Command::Confirm { lease, how, note } => {
+            agent::confirm(ctx, &lease, how, note.as_deref()).await
+        }
         Command::Interruptible { lease, state } => agent::interruptible(ctx, &lease, state).await,
         Command::Yield { lease, .. } => agent::refuse_yield(ctx, &lease).await,
         Command::Reclaim { lease } => agent::reclaim(ctx, &lease).await,

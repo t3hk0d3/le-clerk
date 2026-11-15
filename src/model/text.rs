@@ -11,6 +11,8 @@ use crate::model::types::{ResourceType, ServiceMode, UnitSettings};
 
 /// Longest description, in Unicode scalar values.
 pub const DESCRIPTION_MAX_CHARS: usize = 200;
+/// Longest unit note, in Unicode scalar values.
+pub const NOTE_MAX_CHARS: usize = 500;
 /// Longest usage template, in UTF-8 bytes.
 pub const USAGE_MAX_BYTES: usize = 4096;
 
@@ -26,6 +28,12 @@ pub enum TextError {
     /// The description contains a line break.
     #[error("description must be a single line")]
     DescriptionMultiline,
+    /// The note exceeds [`NOTE_MAX_CHARS`].
+    #[error("note is longer than {max} characters")]
+    NoteTooLong {
+        /// The limit.
+        max: usize,
+    },
     /// The usage template exceeds [`USAGE_MAX_BYTES`].
     #[error("usage is longer than {max} bytes")]
     UsageTooLong {
@@ -47,6 +55,7 @@ impl ErrorCode for TextError {
         match self {
             TextError::DescriptionTooLong { .. } => "description_too_long",
             TextError::DescriptionMultiline => "description_multiline",
+            TextError::NoteTooLong { .. } => "note_too_long",
             TextError::UsageTooLong { .. } => "usage_too_long",
             TextError::UnknownPlaceholder { .. } => "unknown_placeholder",
         }
@@ -152,6 +161,20 @@ impl Description {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+/// Validate `text` as a unit note: at most [`NOTE_MAX_CHARS`] characters,
+/// any content. An empty text clears the note (the caller decides).
+///
+/// # Errors
+/// [`TextError::NoteTooLong`] over the limit.
+pub fn check_note(text: &str) -> Result<(), TextError> {
+    if text.chars().count() > NOTE_MAX_CHARS {
+        return Err(TextError::NoteTooLong {
+            max: NOTE_MAX_CHARS,
+        });
+    }
+    Ok(())
 }
 
 /// One piece of a template.

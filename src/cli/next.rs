@@ -4,7 +4,9 @@
 //! the next step instead.
 
 use leclerk::health::PATH_MISSING;
-use leclerk::model::{DESCRIPTION_MAX_CHARS, TAG_MAX_CHARS, TAGS_MAX, USAGE_MAX_BYTES};
+use leclerk::model::{
+    DESCRIPTION_MAX_CHARS, NOTE_MAX_CHARS, TAG_MAX_CHARS, TAGS_MAX, USAGE_MAX_BYTES,
+};
 use serde_json::{Value, json};
 
 use super::views::dirty_explanation;
@@ -37,15 +39,16 @@ pub fn hide_ended_times(value: &mut Value) {
     }
 }
 
-/// The next step after an error with `code`, for the end of its message.
-/// Only the errors about where a lease or request stands send the agent to
-/// `clerk leases --mine`; a validation error says the limit and the fix.
-#[must_use]
-pub fn after_error(code: &str) -> String {
-    let fixed = match code {
+/// The next step after a validation error that has a limit to name.
+fn limit_fix(code: &str) -> Option<String> {
+    Some(match code {
         "description_too_long" => format!(
             "Fix the command: keep the description to {DESCRIPTION_MAX_CHARS} characters or \
              fewer, and put the board's state in a note (`--note`)."
+        ),
+        "note_too_long" => format!(
+            "Fix the command: keep the note to {NOTE_MAX_CHARS} characters or fewer, naming only \
+             the state you leave the unit in, and run it again."
         ),
         "description_multiline" => {
             "Fix the command: write the description on one line, and put longer text in the \
@@ -63,9 +66,16 @@ pub fn after_error(code: &str) -> String {
             "Fix the command: a tag is 1-{TAG_MAX_CHARS} lowercase letters, digits or '-', and \
              run it again."
         ),
-        _ => String::new(),
-    };
-    if !fixed.is_empty() {
+        _ => return None,
+    })
+}
+
+/// The next step after an error with `code`, for the end of its message.
+/// Only the errors about where a lease or request stands send the agent to
+/// `clerk leases --mine`; a validation error says the limit and the fix.
+#[must_use]
+pub fn after_error(code: &str) -> String {
+    if let Some(fixed) = limit_fix(code) {
         return fixed;
     }
     match code {
@@ -708,6 +718,7 @@ mod tests {
 
         #[test]
         fn other_validation_errors_say_their_limit() {
+            assert!(after_error("note_too_long").contains("500 characters"));
             assert!(after_error("usage_too_long").contains("4096 bytes"));
             assert!(after_error("too_many_tags").contains("16 tags"));
             assert!(after_error("invalid_tag").contains("1-32"));

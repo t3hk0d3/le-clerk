@@ -13,7 +13,7 @@ use crate::inventory::{Created, Promotion, Warning};
 use crate::model::{
     DirtyInfo, EndCause, HealthSpec, HolderRef, LeaseId, LeaseState, Priority, ProjectKey,
     PromotionId, RequestId, Resource, ResourceId, ResourceType, Scope, TagSet, Unit, UnitId,
-    UnitSettings,
+    UnitNote, UnitSettings,
 };
 use crate::scheduler::{AcquireOutcome, BlockedBy, Displaced, Grant, Lease, MyLeases, MyRequest};
 use crate::store::audit::AuditEntry;
@@ -66,6 +66,8 @@ pub struct UnitView {
     pub id: UnitId,
     pub settings: UnitSettings,
     pub description: String,
+    /// The state the last holder left the unit in; `null` when none.
+    pub unit_note: Option<UnitNote>,
     pub dirty: Option<DirtyInfo>,
     pub retiring: bool,
     pub last_health: Option<String>,
@@ -79,6 +81,7 @@ impl From<Unit> for UnitView {
             id: u.id,
             settings: u.settings,
             description: u.description,
+            unit_note: u.note,
             dirty: u.dirty,
             retiring: u.retiring,
             last_health: u.last_health,
@@ -219,6 +222,8 @@ pub struct LeaseView {
     pub settings: UnitSettings,
     pub resource_description: String,
     pub unit_description: String,
+    /// The state the last holder left the unit in; `null` when none.
+    pub unit_note: Option<UnitNote>,
     /// The usage template rendered for this unit.
     pub usage: String,
     /// The resource's tags, sorted.
@@ -283,6 +288,7 @@ impl From<Lease> for LeaseView {
             settings: l.settings,
             resource_description: l.resource_description,
             unit_description: l.unit_description,
+            unit_note: l.unit_note,
             usage: l.usage,
             resource_tags: l.resource_tags,
             state: l.state,

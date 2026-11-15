@@ -1,7 +1,7 @@
 //! Stored inventory records.
 
 use crate::model::{
-    DirtyInfo, HealthSpec, ResourceId, ResourceType, Scope, TagSet, UnitId, UnitSettings,
+    DirtyInfo, HealthSpec, ResourceId, ResourceType, Scope, TagSet, UnitId, UnitNote, UnitSettings,
 };
 
 /// One leasable unit of a resource.
@@ -19,6 +19,8 @@ pub struct Unit {
     pub description: String,
     /// Set when the unit needs cleaning before reuse.
     pub dirty: Option<DirtyInfo>,
+    /// The state the last holder left the unit in.
+    pub note: Option<UnitNote>,
     /// Set when the unit is to be removed once its lease ends.
     pub retiring: bool,
     /// Result text of the last health check.

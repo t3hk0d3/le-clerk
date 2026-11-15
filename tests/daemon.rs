@@ -1843,7 +1843,7 @@ mod restart_grace {
         fn cleaning(&mut self) -> LeaseId {
             let lease = self.grant("a");
             let a = user("a");
-            self.with_tx(|tx, s| s.release(tx, &a, &lease).unwrap());
+            self.with_tx(|tx, s| s.release(tx, &a, &lease, None).unwrap());
             lease
         }
 
@@ -1857,8 +1857,8 @@ mod restart_grace {
             }
             let a = user("a");
             self.with_tx(|tx, s| {
-                s.release(tx, &a, &lease).unwrap();
-                s.confirm(tx, &a, &lease, Confirm::Clean).unwrap();
+                s.release(tx, &a, &lease, None).unwrap();
+                s.confirm(tx, &a, &lease, Confirm::Clean, None).unwrap();
                 s.dispatch(tx).unwrap();
             });
             let id: String = self.with_tx(|tx, _| {

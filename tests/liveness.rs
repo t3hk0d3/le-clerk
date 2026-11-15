@@ -160,7 +160,7 @@ impl Fixture {
 
     fn release(&mut self, who: &Caller, lease: &LeaseId) {
         self.store
-            .tx(|tx| self.sched.release(tx, who, lease))
+            .tx(|tx| self.sched.release(tx, who, lease, None))
             .unwrap();
     }
 
@@ -172,7 +172,7 @@ impl Fixture {
 
     fn confirm(&mut self, who: &Caller, lease: &LeaseId, how: Confirm) {
         self.store
-            .tx(|tx| self.sched.confirm(tx, who, lease, how))
+            .tx(|tx| self.sched.confirm(tx, who, lease, how, None))
             .unwrap();
     }
 

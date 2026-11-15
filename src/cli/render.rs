@@ -436,6 +436,38 @@ pub fn indent(text: &str, indent: usize) -> String {
         .join("\n")
 }
 
+/// `text` on one line: every run of whitespace (line breaks included) is one
+/// space and control characters are dropped, so a note cannot start a new
+/// line, a Markdown block or a terminal escape.
+#[must_use]
+pub fn one_line(text: &str) -> String {
+    text.chars()
+        .filter(|c| c.is_whitespace() || !c.is_control())
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A unit's note for a person, on one line: `note (<by>, <age>): <text>`.
+/// `None` when the unit has no note.
+#[must_use]
+pub fn note_line(note: &Value, now_ms: i64) -> Option<String> {
+    let text = note["text"]
+        .as_str()
+        .map(one_line)
+        .filter(|t| !t.is_empty())?;
+    let by = note["by"].as_str().map(one_line).unwrap_or_default();
+    let age = note["at"].as_i64().map(|at| when(at, now_ms));
+    let who = match (by.is_empty(), age) {
+        (false, Some(age)) => format!(" ({by}, {age})"),
+        (false, None) => format!(" ({by})"),
+        (true, Some(age)) => format!(" ({age})"),
+        (true, None) => String::new(),
+    };
+    Some(format!("note{who}: {text}"))
+}
+
 /// `"text"`.
 #[must_use]
 pub fn quoted(text: &str) -> String {

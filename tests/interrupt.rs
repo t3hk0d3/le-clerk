@@ -186,7 +186,7 @@ impl Fixture {
         how: Confirm,
     ) -> Result<(), SchedulerError> {
         self.store
-            .tx(|tx| self.sched.confirm(tx, who, lease, how))
+            .tx(|tx| self.sched.confirm(tx, who, lease, how, None))
             .map(drop)
     }
 
@@ -230,12 +230,12 @@ impl Fixture {
     }
 
     fn try_release(&mut self, who: &Caller, lease: &LeaseId) -> Result<Lease, SchedulerError> {
-        self.store.tx(|tx| self.sched.release(tx, who, lease))
+        self.store.tx(|tx| self.sched.release(tx, who, lease, None))
     }
 
     fn release(&mut self, who: &Caller, lease: &LeaseId) {
         self.store
-            .tx(|tx| self.sched.release(tx, who, lease))
+            .tx(|tx| self.sched.release(tx, who, lease, None))
             .unwrap();
     }
 

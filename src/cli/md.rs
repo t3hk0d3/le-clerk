@@ -333,6 +333,14 @@ fn field(key: &str, v: &Value, now_ms: i64, indent: usize) -> String {
                         now_ms,
                         indent + 2,
                     ),
+                    // A note is one line: its text cannot open a heading, a
+                    // list item or a field of its own.
+                    ("unit_note", "text" | "by", Some(text)) => field(
+                        k,
+                        &Value::String(super::render::one_line(text)),
+                        now_ms,
+                        indent + 2,
+                    ),
                     _ => field(k, x, now_ms, indent + 2),
                 })
                 .collect();

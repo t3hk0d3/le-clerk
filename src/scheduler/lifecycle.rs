@@ -13,6 +13,7 @@ use serde_json::json;
 
 use crate::model::{
     Caller, DirtyInfo, DirtyReason, EndCause, HolderRef, LeaseId, LeaseState, ResourceId, UnitId,
+    UnitNote, check_note,
 };
 use crate::scheduler::dispatch::{HealthCache, QueueSnapshot};
 use crate::scheduler::{
@@ -573,8 +574,17 @@ impl Scheduler {
     /// [`SchedulerError::NotFound`]; [`SchedulerError::NotYours`] for
     /// another holder's lease; [`SchedulerError::BadState`] unless held,
     /// paused or offered.
-    pub fn release(&self, tx: &Tx, who: &Caller, id: &LeaseId) -> Result<Lease, SchedulerError> {
+    pub fn release(
+        &self,
+        tx: &Tx,
+        who: &Caller,
+        id: &LeaseId,
+        note: Option<&str>,
+    ) -> Result<Lease, SchedulerError> {
         let now = self.now();
+        if let Some(text) = note {
+            check_note(text)?;
+        }
         let lease = Self::lease_to_release(tx, who, id)?;
         if lease.state == LeaseState::Offered {
             return self.decline_offer(tx, who, &lease);
@@ -588,6 +598,7 @@ impl Scheduler {
                 &json!({ "lease": id, "paused": true }),
             )?;
             self.finish(tx, &lease, EndCause::Released, true, now)?;
+            self.leave_note(tx, &lease, note)?;
             return Self::view(tx, id);
         }
         if lease.state != LeaseState::Held {
@@ -598,6 +609,7 @@ impl Scheduler {
             && !Self::stays_past_end(tx, &lease)?
         {
             self.expire(tx, &lease)?;
+            self.leave_note(tx, &lease, note)?;
             return Self::view(tx, id);
         }
         let window = millis(Duration::from_secs(self.config.cleanup_window));
@@ -612,7 +624,82 @@ impl Scheduler {
             ),
         )?;
         audit::record(tx, now, who, "released", &json!({ "lease": id }))?;
+        self.leave_note(tx, &lease, note)?;
         Self::view(tx, id)
+    }
+
+    /// Write the note a holder leaves with `lease`, when it gave one:
+    /// an empty text clears it.
+    fn leave_note(
+        &self,
+        tx: &Tx,
+        lease: &LeaseRow,
+        note: Option<&str>,
+    ) -> Result<(), SchedulerError> {
+        if let Some(text) = note {
+            Self::write_note(tx, lease.unit_row, text, note_writer(lease), self.now())?;
+        }
+        Ok(())
+    }
+
+    /// Set or clear the note of the unit at `unit_row`.
+    fn write_note(
+        tx: &Tx,
+        unit_row: i64,
+        text: &str,
+        by: String,
+        at: i64,
+    ) -> Result<Option<UnitNote>, SchedulerError> {
+        let note = (!text.is_empty()).then(|| UnitNote {
+            text: text.to_owned(),
+            by,
+            at,
+        });
+        inventory_sql::set_note(tx, unit_row, note.as_ref())?;
+        Ok(note)
+    }
+
+    /// Set (or, with an empty `text`, clear) the note on a unit, as the
+    /// user or as the agent holding it. Returns the note now on the unit.
+    ///
+    /// # Errors
+    /// [`SchedulerError::Text`] over the note limit;
+    /// [`SchedulerError::NotFound`] for a resource or unit the caller cannot
+    /// see; [`SchedulerError::NotHolder`] for an agent that does not hold
+    /// the unit (a held or cleaning lease of its own).
+    pub fn note_unit(
+        &self,
+        tx: &Tx,
+        who: &Caller,
+        resource: &ResourceId,
+        unit: &UnitId,
+        text: &str,
+    ) -> Result<Option<UnitNote>, SchedulerError> {
+        check_note(text)?;
+        let row = inventory_sql::find_visible(tx, who.project.as_ref(), resource)?
+            .ok_or(SchedulerError::NotFound)?;
+        let unit = inventory_sql::find_unit(tx, row, unit)?.ok_or(SchedulerError::NotFound)?;
+        let by = if matches!(who.holder, HolderRef::AgentSession { .. }) {
+            let lease = leases::live_leases_on(tx, &[unit.row])?
+                .into_iter()
+                .find(|l| {
+                    l.holder == who.holder
+                        && matches!(l.state, LeaseState::Held | LeaseState::Cleaning)
+                })
+                .ok_or(SchedulerError::NotHolder)?;
+            note_writer(&lease)
+        } else {
+            "user".to_owned()
+        };
+        let note = Self::write_note(tx, unit.row, text, by, self.now())?;
+        audit::record(
+            tx,
+            self.now(),
+            who,
+            "unit_noted",
+            &json!({ "resource": resource, "unit": unit.id, "cleared": note.is_none() }),
+        )?;
+        Ok(note)
     }
 
     /// Release a lease because the command that used it failed: it ends at
@@ -708,7 +795,11 @@ impl Scheduler {
         who: &Caller,
         id: &LeaseId,
         how: Confirm,
+        note: Option<&str>,
     ) -> Result<Option<Lease>, SchedulerError> {
+        if let Some(text) = note {
+            check_note(text)?;
+        }
         if how == Confirm::Yielded {
             self.confirm_yielded(tx, who, id)?;
             return Ok(None);
@@ -724,6 +815,7 @@ impl Scheduler {
         audit::record(tx, now, who, "cleanup_confirmed", &json!({ "lease": id }))?;
         let cause = lease.cleanup_cause.unwrap_or(EndCause::Released);
         self.finish(tx, &lease, cause, true, now)?;
+        self.leave_note(tx, &lease, note)?;
         Ok(None)
     }
 
@@ -886,6 +978,21 @@ impl Scheduler {
         }
         Ok(())
     }
+}
+
+/// Who a note by the holder of `lease` is from: the lease's purpose, or when
+/// that is empty the kind of holder. Never a session id.
+fn note_writer(lease: &LeaseRow) -> String {
+    let purpose = lease.purpose.trim();
+    if !purpose.is_empty() {
+        return purpose.to_owned();
+    }
+    match lease.holder {
+        HolderRef::AgentSession { .. } => "an agent",
+        HolderRef::CliProcess { .. } => "a process",
+        HolderRef::User { .. } => "user",
+    }
+    .to_owned()
 }
 
 #[cfg(test)]

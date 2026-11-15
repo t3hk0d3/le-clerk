@@ -247,6 +247,10 @@ pub struct ReleaseArgs {
     /// (`command_failed`), with no cleanup window.
     #[serde(default)]
     pub failed: bool,
+    /// The state the unit is left in; empty clears the unit's note. Sent
+    /// only when given.
+    #[serde(default)]
+    pub note: Option<String>,
 }
 
 /// `cancel`.
@@ -273,6 +277,20 @@ pub struct ConfirmArgs {
     /// `"clean"` (the default) or `"yielded"`.
     #[serde(default = "clean")]
     pub how: Confirm,
+    /// The state the unit is left in (`clean` only); empty clears the
+    /// unit's note. Sent only when given.
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// `unit_note`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnitNoteArgs {
+    pub resource: ResourceId,
+    pub unit: UnitId,
+    /// The note; empty clears it.
+    pub text: String,
 }
 
 /// `request_cleanup_extension`.
@@ -482,6 +500,8 @@ commands! {
     AddUnit(AddUnitArgs) = "add_unit", read_only: false;
     /// Change a unit's settings or description.
     UpdateUnit(UpdateUnitArgs) = "update_unit", read_only: false;
+    /// Set or clear a unit's note.
+    UnitNote(UnitNoteArgs) = "unit_note", read_only: false;
     /// Remove a free unit.
     RemoveUnit(UnitArgs) = "remove_unit", read_only: false;
     /// Retire a unit (remove now, or once its lease ends).
@@ -741,6 +761,7 @@ impl Command {
             Self::DeleteResource(_, a) | Self::GetResource(_, a) => resource(&a.id),
             Self::AddUnit(_, a) => resource(&a.resource),
             Self::UpdateUnit(_, a) => unit(&a.resource, &a.unit, &a.scope, false),
+            Self::UnitNote(_, a) => unit(&a.resource, &a.unit, &None, false),
             Self::RemoveUnit(_, a) | Self::RetireUnit(_, a) => {
                 unit(&a.resource, &a.unit, &a.scope, false)
             }
@@ -854,6 +875,10 @@ impl Command {
                 sched.forget_health(&[updated.value.row]);
                 encode(CreatedUnit::from(updated))
             }
+            Self::UnitNote(who, a) => {
+                let note = sched.note_unit(tx, &who, &a.resource, &a.unit, &a.text)?;
+                encode(json!({ "unit_note": note }))
+            }
             Self::RemoveUnit(who, a) => {
                 let who = scoped(tx, who, a.scope.as_ref(), &a.resource)?;
                 inv.remove_unit(tx, &who, &a.resource, &a.unit)?;
@@ -909,7 +934,7 @@ impl Command {
                 let lease = if a.failed {
                     sched.release_failed(tx, &who, &a.lease_id)?
                 } else {
-                    sched.release(tx, &who, &a.lease_id)?
+                    sched.release(tx, &who, &a.lease_id, a.note.as_deref())?
                 };
                 encode(LeaseView::from(lease))
             }
@@ -927,10 +952,12 @@ impl Command {
             Self::ListMyLeases(who, NoArgs {}) => {
                 encode(MyLeasesView::from(sched.my_leases(tx, &who)?))
             }
-            Self::Confirm(who, a) => match sched.confirm(tx, &who, &a.lease_id, a.how)? {
-                Some(already) => encode(LeaseView::from(already)),
-                None => Ok(Value::Null),
-            },
+            Self::Confirm(who, a) => {
+                match sched.confirm(tx, &who, &a.lease_id, a.how, a.note.as_deref())? {
+                    Some(already) => encode(LeaseView::from(already)),
+                    None => Ok(Value::Null),
+                }
+            }
             Self::RequestCleanupExtension(who, a) => encode(LeaseView::from(
                 sched.request_cleanup_extension(tx, &who, &a.lease_id, &a.reason)?,
             )),

@@ -10,7 +10,7 @@ pub use ids::{IdError, LeaseId, NoticeId, PromotionId, RequestId, ResourceId, Un
 pub use resource::{Resource, Unit};
 pub use tag::{TAG_MAX_CHARS, TAGS_MAX, Tag, TagError, TagSet};
 pub use text::{
-    DESCRIPTION_MAX_CHARS, Description, RenderResource, RenderUnit, TextError, USAGE_MAX_BYTES,
-    UsageTemplate, placeholder_keys,
+    DESCRIPTION_MAX_CHARS, Description, NOTE_MAX_CHARS, RenderResource, RenderUnit, TextError,
+    USAGE_MAX_BYTES, UsageTemplate, check_note, placeholder_keys,
 };
 pub use types::*;

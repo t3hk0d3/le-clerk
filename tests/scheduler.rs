@@ -710,7 +710,7 @@ mod scheduler {
                 f.store
                     .tx(|tx| {
                         f.sched
-                            .confirm(tx, &caller("a"), &g.lease_id, Confirm::Yielded)
+                            .confirm(tx, &caller("a"), &g.lease_id, Confirm::Yielded, None)
                     })
                     .unwrap();
                 let out = f

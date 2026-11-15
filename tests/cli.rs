@@ -8689,6 +8689,258 @@ mod cli {
             assert!(shown.contains("1h (default)"), "{shown}");
         }
     }
+
+    /// Unit notes (spec 13.2): the state a holder left a unit in.
+    mod unit_note {
+        use super::*;
+
+        fn board(env: &Env) {
+            seed(env, "board", "k1");
+        }
+
+        fn unit_of(shown: &Value) -> &Value {
+            &shown["units"][0]
+        }
+
+        mod set_by_the_user {
+            use super::*;
+
+            #[test]
+            fn the_slash_form_equals_the_two_argument_form() {
+                let env = Env::new();
+                board(&env);
+                let slash = env.ok(&["unit", "note", "board/u1", "on v0.6.0"]);
+                let spaced = env.ok(&["unit", "note", "board", "u1", "on v0.6.0"]);
+                assert_eq!(slash["unit_note"]["text"], "on v0.6.0", "{slash}");
+                assert_eq!(slash["unit_note"]["text"], spaced["unit_note"]["text"]);
+                assert_eq!(slash["unit_note"]["by"], "user", "{slash}");
+            }
+
+            #[test]
+            fn resource_show_and_status_show_the_note_with_writer_and_time() {
+                let env = Env::new();
+                board(&env);
+                env.ok(&["unit", "note", "board/u1", "on v0.6.0"]);
+                let shown = env.ok(&["resource", "show", "board"]);
+                let note = &unit_of(&shown)["unit_note"];
+                assert_eq!(note["text"], "on v0.6.0", "{shown}");
+                assert_eq!(note["by"], "user");
+                assert!(note["at"].as_i64().unwrap() > 0);
+                let status = env.ok(&["status"]);
+                assert_eq!(
+                    status["resources"][0]["units"][0]["unit_note"]["text"], "on v0.6.0",
+                    "{status}"
+                );
+            }
+
+            #[test]
+            fn an_empty_text_clears_the_note() {
+                let env = Env::new();
+                board(&env);
+                env.ok(&["unit", "note", "board/u1", "on v0.6.0"]);
+                let cleared = env.ok(&["unit", "note", "board/u1", ""]);
+                assert_eq!(cleared["unit_note"], Value::Null, "{cleared}");
+                let shown = env.ok(&["resource", "show", "board"]);
+                assert_eq!(unit_of(&shown)["unit_note"], Value::Null, "{shown}");
+            }
+
+            #[test]
+            fn over_500_characters_is_note_too_long() {
+                let env = Env::new();
+                board(&env);
+                let long = "x".repeat(501);
+                let error = error_of(
+                    env.cmd()
+                        .args(["--json", "unit", "note", "board/u1", &long]),
+                    2,
+                );
+                assert_eq!(error["code"], "note_too_long", "{error}");
+            }
+
+            #[test]
+            fn without_text_is_a_usage_error() {
+                let env = Env::new();
+                board(&env);
+                let error = error_of(env.cmd().args(["--json", "unit", "note", "board/u1"]), 2);
+                assert_eq!(error["code"], "usage_error", "{error}");
+            }
+        }
+
+        mod by_agents {
+            use super::*;
+
+            #[test]
+            fn an_agent_not_holding_the_unit_is_not_holder() {
+                let env = Env::new();
+                board(&env);
+                let dir = env.dir("alpha");
+                let out = env
+                    .agent("s1", &dir)
+                    .args(["unit", "note", "board/u1", "mine"])
+                    .output()
+                    .unwrap();
+                let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+                assert_eq!(body["error"]["code"], "not_holder", "{body}");
+                assert_ne!(out.status.code(), Some(0));
+                let shown = env.ok(&["resource", "show", "board"]);
+                assert_eq!(unit_of(&shown)["unit_note"], Value::Null);
+            }
+
+            #[test]
+            fn the_holder_sets_it_with_its_purpose_as_writer() {
+                let env = Env::new();
+                board(&env);
+                let dir = env.dir("alpha");
+                json_of(env.agent("s1", &dir).args([
+                    "acquire",
+                    "board",
+                    "--for",
+                    "10m",
+                    "--purpose",
+                    "flashing v2",
+                ]));
+                let body = json_of(env.agent("s1", &dir).args([
+                    "unit",
+                    "note",
+                    "board/u1",
+                    "serial console on",
+                ]));
+                assert_eq!(body["unit_note"]["by"], "flashing v2", "{body}");
+                assert_eq!(body["unit_note"]["text"], "serial console on");
+            }
+        }
+
+        mod left_at_release_and_confirm {
+            use super::*;
+
+            #[test]
+            fn release_note_shows_in_the_next_grant_with_age_and_writer() {
+                let env = Env::new();
+                board(&env);
+                let dir = env.dir("alpha");
+                let lease = lease_of(&json_of(env.agent("s1", &dir).args([
+                    "acquire",
+                    "board",
+                    "--for",
+                    "10m",
+                    "--purpose",
+                    "flashing v2",
+                ])));
+                json_of(
+                    env.agent("s1", &dir)
+                        .args(["release", &lease, "--note", "on v0.6.0"]),
+                );
+                let grant = env.ok(&["acquire", "board", "--for", "10m"]);
+                assert_eq!(grant["unit_note"]["text"], "on v0.6.0", "{grant}");
+                assert_eq!(grant["unit_note"]["by"], "flashing v2");
+                assert!(grant["unit_note"]["at"].as_i64().unwrap() > 0);
+            }
+
+            #[test]
+            fn confirm_clean_note_is_left_on_the_unit() {
+                let env = Env::new();
+                board(&env);
+                let dir = env.dir("alpha");
+                let lease = lease_of(&json_of(env.agent("s1", &dir).args([
+                    "acquire",
+                    "board",
+                    "--for",
+                    "10m",
+                    "--purpose",
+                    "flashing v2",
+                ])));
+                json_of(env.agent("s1", &dir).args(["release", &lease, "--cleanup"]));
+                json_of(
+                    env.agent("s1", &dir)
+                        .args(["confirm", &lease, "clean", "--note", "wiped"]),
+                );
+                let shown = env.ok(&["resource", "show", "board"]);
+                assert_eq!(unit_of(&shown)["unit_note"]["text"], "wiped", "{shown}");
+            }
+
+            #[test]
+            fn a_too_long_release_note_keeps_the_lease() {
+                let env = Env::new();
+                board(&env);
+                let dir = env.dir("alpha");
+                let lease = lease_of(&json_of(
+                    env.agent("s1", &dir)
+                        .args(["acquire", "board", "--for", "10m"]),
+                ));
+                let long = "x".repeat(501);
+                let out = env
+                    .agent("s1", &dir)
+                    .args(["release", &lease, "--note", &long])
+                    .output()
+                    .unwrap();
+                let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+                assert_eq!(body["error"]["code"], "note_too_long", "{body}");
+                let got = json_of(env.agent("s1", &dir).args(["leases", "--mine"]));
+                assert_eq!(got["leases"][0]["state"], "held", "{got}");
+            }
+
+            #[test]
+            fn the_note_too_long_next_step_says_the_limit() {
+                let env = Env::new();
+                board(&env);
+                let dir = env.dir("alpha");
+                json_of(
+                    env.agent("s1", &dir)
+                        .args(["acquire", "board", "--for", "10m"]),
+                );
+                let long = "x".repeat(501);
+                let out = env
+                    .agent_md("s1", &dir)
+                    .args(["unit", "note", "board/u1", &long])
+                    .output()
+                    .unwrap();
+                let text = String::from_utf8(out.stdout).unwrap();
+                assert!(text.contains("note_too_long"), "{text}");
+                assert!(text.contains("500 characters"), "{text}");
+                assert!(!text.contains("leases --mine"), "{text}");
+            }
+        }
+
+        mod shown_safely {
+            use super::*;
+
+            const NASTY: &str = "line one\n## Heading\n- item: fake\n\u{1b}[31mred";
+
+            #[test]
+            fn markdown_shows_the_note_on_one_line_inside_its_field() {
+                let env = Env::new();
+                board(&env);
+                let dir = env.dir("alpha");
+                env.ok(&["unit", "note", "board/u1", NASTY]);
+                let out = env
+                    .agent_md("s1", &dir)
+                    .args(["resource", "show", "board"])
+                    .output()
+                    .unwrap();
+                let text = String::from_utf8(out.stdout).unwrap();
+                assert!(
+                    text.contains("- text: line one ## Heading - item: fake [31mred"),
+                    "{text}"
+                );
+                assert!(!text.contains('\u{1b}'), "{text}");
+                assert!(!text.lines().any(|l| l.starts_with("## Heading")), "{text}");
+            }
+
+            #[test]
+            fn the_person_view_shows_the_note_on_one_line() {
+                let env = Env::new();
+                board(&env);
+                env.ok(&["unit", "note", "board/u1", NASTY]);
+                let shown = env.tty(r#""$CLERK" status < /dev/null"#);
+                let lines: Vec<&str> = shown.lines().filter(|l| l.contains("note (user")).collect();
+                assert_eq!(lines.len(), 1, "{shown}");
+                assert!(
+                    lines[0].contains("line one ## Heading - item: fake [31mred"),
+                    "{shown}"
+                );
+            }
+        }
+    }
 }
 
 /// Wait up to `limit` for `child`; kill it when it overruns.

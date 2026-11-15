@@ -276,6 +276,7 @@ fn exit_for(code: &str) -> u8 {
         | "conflicting_tag_edit"
         | "description_multiline"
         | "description_too_long"
+        | "note_too_long"
         | "usage_too_long"
         | "unknown_placeholder"
         | "health_empty"
@@ -561,6 +562,7 @@ mod tests {
                     "conflicting_tag_edit",
                     "description_multiline",
                     "description_too_long",
+                    "note_too_long",
                     "usage_too_long",
                     "unknown_placeholder",
                     "health_empty",

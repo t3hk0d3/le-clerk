@@ -70,6 +70,9 @@ pub enum UnitAction {
     Remove(UnitRef),
     /// Retire a unit: removed now, or once its lease ends.
     Retire(UnitRef),
+    /// Set the note on a unit: the state you leave it in, for whoever holds
+    /// it next. Only its holder or the user may; an empty text clears it.
+    Note(NoteArgs),
 }
 
 impl UnitAction {
@@ -80,6 +83,7 @@ impl UnitAction {
             Self::Update(_) => "unit update",
             Self::Remove(_) => "unit remove",
             Self::Retire(_) => "unit retire",
+            Self::Note(_) => "unit note",
         }
     }
 }
@@ -252,6 +256,16 @@ pub struct UnitRef {
     unit: Option<String>,
     #[command(flatten)]
     scope: ScopeFlag,
+}
+
+#[derive(Args)]
+pub struct NoteArgs {
+    /// The resource id, or `<resource>/<unit>`.
+    resource: String,
+    /// The unit id when given as a separate word; otherwise the note text.
+    unit_or_text: Option<String>,
+    /// The note text (up to 500 characters); `""` clears the note.
+    text: Option<String>,
 }
 
 #[derive(Args)]
@@ -431,6 +445,7 @@ pub async fn unit(ctx: &Ctx, action: UnitAction) -> anyhow::Result<()> {
         UnitAction::Update(args) => update_unit(ctx, args).await,
         UnitAction::Remove(r) => remove_unit(ctx, r, "remove_unit").await,
         UnitAction::Retire(r) => remove_unit(ctx, r, "retire_unit").await,
+        UnitAction::Note(args) => note_unit(ctx, args).await,
     }
 }
 
@@ -806,6 +821,50 @@ async fn remove_unit(ctx: &Ctx, r: UnitRef, method: &'static str) -> anyhow::Res
             format!("Retired unit {name}: it was removed now.")
         }
     }))
+}
+
+/// `clerk unit note <resource>/<unit> <text>` (or `<resource> <unit> <text>`).
+async fn note_unit(ctx: &Ctx, args: NoteArgs) -> anyhow::Result<()> {
+    let (unit_word, text) = if args.resource.contains('/') {
+        if args.text.is_some() {
+            return Err(UsageError(format!(
+                "Name the unit once: `{}`, then the note text.",
+                args.resource
+            ))
+            .into());
+        }
+        (None, args.unit_or_text)
+    } else {
+        (args.unit_or_text, args.text)
+    };
+    let (resource, unit) = unit_ref(&args.resource, unit_word.as_deref())?;
+    let text = text.ok_or_else(|| {
+        UsageError(format!(
+            "Give the note text: `clerk unit note {resource}/{unit} \"<state>\"`; an empty \
+             text (\"\") clears the note."
+        ))
+    })?;
+    let caller = ctx.caller(CallerKind::Interactive)?;
+    let result = ctx
+        .client()
+        .await?
+        .call(
+            "unit_note",
+            &caller,
+            json!({"resource": resource, "unit": unit, "text": text}),
+        )
+        .await?;
+    let name = format!("{resource}/{unit}");
+    ctx.out.emit(&View::new(
+        json!({ "resource": resource, "unit": unit, "unit_note": result["unit_note"] }),
+        move |v| {
+            if v["unit_note"].is_null() {
+                format!("Cleared the note on {name}.")
+            } else {
+                format!("Noted {name}: whoever holds it next sees the note.")
+            }
+        },
+    ))
 }
 
 /// One `warning: …` line per warning, each on a new line.

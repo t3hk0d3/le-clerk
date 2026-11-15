@@ -46,7 +46,8 @@ use crate::inventory::{Inventory, InventoryError, View};
 use crate::model::{
     BuiltinCheck, Caller, Check, DirtyInfo, EndCause, HealthSpec, HolderRef, LeaseId, LeaseState,
     Priority, ProjectKey, RenderResource, RenderUnit, RequestId, Resource, ResourceId,
-    ResourceType, Scope, ServiceMode, TagSet, Unit, UnitId, UnitSettings, UsageTemplate,
+    ResourceType, Scope, ServiceMode, TagSet, TextError, Unit, UnitId, UnitNote, UnitSettings,
+    UsageTemplate,
 };
 use crate::store::inventory::{self as inventory_sql, ScopeFilter};
 use crate::store::leases::{self, LeaseRow, NewLease, NewRequest, RequestRow};
@@ -153,6 +154,7 @@ pub struct AcquireRequest {
 struct Brief {
     resource_description: String,
     unit_description: String,
+    unit_note: Option<UnitNote>,
     usage: String,
     resource_tags: TagSet,
 }
@@ -173,6 +175,7 @@ fn brief(resource: &Resource, unit: &Unit) -> Brief {
     Brief {
         resource_description: resource.description.clone(),
         unit_description: unit.description.clone(),
+        unit_note: unit.note.clone(),
         usage,
         resource_tags: resource.tags.clone(),
     }
@@ -189,6 +192,9 @@ pub struct Grant {
     pub resource_description: String,
     /// The unit's description.
     pub unit_description: String,
+    /// The note on the unit when it was granted: the state its last holder
+    /// left it in.
+    pub unit_note: Option<UnitNote>,
     /// The resource's usage template, rendered for this unit.
     pub usage: String,
     /// The resource's tags.
@@ -329,6 +335,8 @@ pub struct Lease {
     pub resource_description: String,
     /// The unit's description.
     pub unit_description: String,
+    /// The note on the unit now.
+    pub unit_note: Option<UnitNote>,
     /// The resource's usage template, rendered for this unit.
     pub usage: String,
     /// The resource's tags.
@@ -456,6 +464,9 @@ pub enum SchedulerError {
         /// The unit's device path.
         path: PathBuf,
     },
+    /// A note is too long.
+    #[error(transparent)]
+    Text(#[from] TextError),
     /// Storage failed.
     #[error(transparent)]
     Store(#[from] StoreError),
@@ -476,6 +487,7 @@ impl ErrorCode for SchedulerError {
             SchedulerError::BorrowerNotOverrun { .. } => "borrower_not_overrun",
             SchedulerError::BadState { .. } => "bad_state",
             SchedulerError::DeviceAbsent { .. } => "device_absent",
+            SchedulerError::Text(e) => e.code(),
             SchedulerError::Store(e) => e.code(),
         }
     }
@@ -535,6 +547,8 @@ pub struct UnitStatus {
     pub id: UnitId,
     /// The unit's description.
     pub description: String,
+    /// The state the last holder left the unit in.
+    pub unit_note: Option<UnitNote>,
     pub retiring: bool,
     pub dirty: Option<DirtyInfo>,
     pub last_health: Option<String>,
@@ -1228,6 +1242,7 @@ impl Scheduler {
             settings: unit.settings.clone(),
             resource_description: brief.resource_description,
             unit_description: brief.unit_description,
+            unit_note: brief.unit_note,
             usage: brief.usage,
             resource_tags: brief.resource_tags,
             // Invariant: a held hand-over always sets ends_at.
@@ -1595,6 +1610,7 @@ impl Scheduler {
             settings: unit.settings.clone(),
             resource_description: brief.resource_description,
             unit_description: brief.unit_description,
+            unit_note: brief.unit_note,
             usage: brief.usage,
             resource_tags: brief.resource_tags,
             state: lease.state,
@@ -1802,6 +1818,7 @@ impl Scheduler {
                 units.push(UnitStatus {
                     id: unit.id.clone(),
                     description: unit.description.clone(),
+                    unit_note: unit.note.clone(),
                     retiring: unit.retiring,
                     dirty: unit.dirty.clone(),
                     last_health: unit.last_health.clone(),

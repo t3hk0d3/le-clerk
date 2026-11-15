@@ -8,7 +8,7 @@ use serde_json::json;
 use crate::dedup::Identity;
 use crate::model::{
     Caller, DirtyInfo, HealthSpec, ProjectKey, PromotionId, Resource, ResourceId, ResourceType,
-    Scope, TagSet, Unit, UnitId, UnitSettings,
+    Scope, TagSet, Unit, UnitId, UnitNote, UnitSettings,
 };
 use crate::store::{StoreError, Tx, audit, enum_text, parse_enum};
 
@@ -305,7 +305,7 @@ pub fn unit_busy(tx: &Tx, unit_row: i64) -> Result<bool, StoreError> {
 }
 
 const UNIT_COLUMNS: &str = "row_id, resource_row, id, settings, description, dirty_reason, dirty_at, \
-     dirty_prev_holder, retiring, last_health, last_health_at, created_at";
+     dirty_prev_holder, retiring, last_health, last_health_at, created_at, note, note_by, note_at";
 
 fn unit_from_row(r: &Row<'_>) -> rusqlite::Result<Result<Unit, StoreError>> {
     let row: i64 = r.get(0)?;
@@ -320,6 +320,9 @@ fn unit_from_row(r: &Row<'_>) -> rusqlite::Result<Result<Unit, StoreError>> {
     let last_health: Option<String> = r.get(9)?;
     let last_health_at: Option<i64> = r.get(10)?;
     let created_at: i64 = r.get(11)?;
+    let note: Option<String> = r.get(12)?;
+    let note_by: Option<String> = r.get(13)?;
+    let note_at: Option<i64> = r.get(14)?;
     Ok((|| {
         let dirty = match (dirty_reason, dirty_at, dirty_prev) {
             (Some(reason), Some(at), Some(prev)) => Some(DirtyInfo {
@@ -329,6 +332,10 @@ fn unit_from_row(r: &Row<'_>) -> rusqlite::Result<Result<Unit, StoreError>> {
             }),
             _ => None,
         };
+        let note = match (note, note_by, note_at) {
+            (Some(text), Some(by), Some(at)) => Some(UnitNote { text, by, at }),
+            _ => None,
+        };
         Ok(Unit {
             row,
             resource_row,
@@ -336,6 +343,7 @@ fn unit_from_row(r: &Row<'_>) -> rusqlite::Result<Result<Unit, StoreError>> {
             settings: serde_json::from_str(&settings)?,
             description,
             dirty,
+            note,
             retiring,
             last_health,
             last_health_at,
@@ -845,6 +853,23 @@ pub fn record_health(tx: &Tx, row: i64, text: &str, at: i64) -> Result<(), Store
     tx.conn().execute(
         "UPDATE units SET last_health = ?2, last_health_at = ?3 WHERE row_id = ?1",
         rusqlite::params![row, text, at],
+    )?;
+    Ok(())
+}
+
+/// Set or clear a unit's note.
+///
+/// # Errors
+/// [`StoreError`] on SQL failure.
+pub fn set_note(tx: &Tx, row: i64, note: Option<&UnitNote>) -> Result<(), StoreError> {
+    tx.conn().execute(
+        "UPDATE units SET note = ?2, note_by = ?3, note_at = ?4 WHERE row_id = ?1",
+        rusqlite::params![
+            row,
+            note.map(|n| n.text.as_str()),
+            note.map(|n| n.by.as_str()),
+            note.map(|n| n.at)
+        ],
     )?;
     Ok(())
 }

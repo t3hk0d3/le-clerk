@@ -536,13 +536,13 @@ impl View<'_> {
                     // give it back.
                     Err(e) => {
                         tracing::debug!(error = %e, "cancel after the claim went through");
-                        lease::finish(self.client, self.caller, &lease).await?;
+                        lease::finish(self.client, self.caller, &lease, None).await?;
                         (json!({"released": lease}), released_text(&lease))
                     }
                 }
             }
             Phase::Held { lease } => {
-                lease::finish(self.client, self.caller, &lease).await?;
+                lease::finish(self.client, self.caller, &lease, None).await?;
                 (json!({"released": lease}), released_text(&lease))
             }
         };

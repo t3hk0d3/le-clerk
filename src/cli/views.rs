@@ -695,6 +695,9 @@ fn unit_block(u: &Value, now_ms: i64, style: Style) -> String {
             render::wrap(&details.join(SEP), 6, render::width())
         );
     }
+    if let Some(note) = render::note_line(&u["unit_note"], now_ms) {
+        let _ = write!(t, "\n      {note}");
+    }
     t
 }
 
@@ -883,6 +886,9 @@ pub fn resource_text(r: &Value) -> String {
         if let Some(d) = some_text(&u["description"]) {
             let _ = write!(t, "\n{}", render::wrap(d, 4 + id_width + 2, width));
         }
+        if let Some(note) = render::note_line(&u["unit_note"], SystemClock.now_ms()) {
+            let _ = write!(t, "\n{}{note}", " ".repeat(4 + id_width + 2));
+        }
     }
     if let Some(usage) = some_text(&r["usage"]) {
         let _ = write!(t, "\n  usage (template):\n{}", render::indent(usage, 4));
@@ -1013,6 +1019,9 @@ pub fn brief_text(l: &Value) -> String {
         ));
     }
     lines.push(format!("  {}", settings_line(&l["settings"])));
+    if let Some(note) = render::note_line(&l["unit_note"], SystemClock.now_ms()) {
+        lines.push(format!("  {note}"));
+    }
     if let Some(usage) = some_text(&l["usage"]) {
         lines.push(format!("  usage:\n{}", render::indent(usage, 4)));
     }

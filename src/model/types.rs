@@ -369,6 +369,18 @@ pub enum DirtyReason {
     AdminForced,
 }
 
+/// The state a holder left a unit in: free text, who wrote it and when.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnitNote {
+    /// The text, at most [`crate::model::NOTE_MAX_CHARS`] characters.
+    pub text: String,
+    /// The writer: the lease's purpose for a holder, `user` for the user.
+    /// Never a session id.
+    pub by: String,
+    /// When it was written, unix milliseconds.
+    pub at: i64,
+}
+
 /// Why a unit is dirty, when, and who last held it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirtyInfo {

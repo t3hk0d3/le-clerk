@@ -376,13 +376,20 @@ pub async fn cancel_request(ctx: &Ctx, request: String) -> anyhow::Result<()> {
         }))
 }
 
-pub async fn release(ctx: &Ctx, lease: String, cleanup: bool) -> anyhow::Result<()> {
+pub async fn release(
+    ctx: &Ctx,
+    lease: String,
+    cleanup: bool,
+    note: Option<String>,
+) -> anyhow::Result<()> {
     let client = ctx.client().await?;
     let caller = lease_caller(ctx, &client, &lease).await?;
     if cleanup {
-        let view = client
-            .call("release", &caller, json!({ "lease_id": lease }))
-            .await?;
+        let mut args = json!({ "lease_id": lease });
+        if let Some(note) = &note {
+            args["note"] = json!(note);
+        }
+        let view = client.call("release", &caller, args).await?;
         return ctx.out.emit(&View::new(view, |v| {
             format!(
                 "Released: lease {} is in its cleanup window; `clerk confirm {} clean` ends it.",
@@ -391,7 +398,7 @@ pub async fn release(ctx: &Ctx, lease: String, cleanup: bool) -> anyhow::Result<
             )
         }));
     }
-    let view = finish(&client, &caller, &lease).await?;
+    let view = finish(&client, &caller, &lease, note.as_deref()).await?;
     ctx.out.emit(&View::new(view, |v| {
         format!(
             "Released: lease {} has ended and its cleanup is confirmed.",
@@ -613,20 +620,40 @@ pub async fn cancel(client: &Client, caller: &Caller, request: &str) -> Result<(
 ///
 /// # Errors
 /// `not_found` for an ended lease; the daemon's errors.
-pub async fn finish(client: &Client, caller: &Caller, lease: &str) -> Result<Value, ApiError> {
+pub async fn finish(
+    client: &Client,
+    caller: &Caller,
+    lease: &str,
+    note: Option<&str>,
+) -> Result<Value, ApiError> {
     let args = json!({ "lease_id": lease });
+    // The note goes with the release; a lease already in cleanup has none
+    // to send it with, so it goes with the confirm.
+    let with_note = |mut args: Value| {
+        if let Some(note) = note {
+            args["note"] = json!(note);
+        }
+        args
+    };
+    let mut noted = false;
     let mut view = match client.call("get_lease", caller, args.clone()).await {
         Ok(view) => view,
         // Another holder's lease is not shown to the caller; releasing it
         // says whose kind it is (`not_yours`).
         Err(e) if e.code == "not_found" => {
-            match client.call("release", caller, args.clone()).await {
+            match client
+                .call("release", caller, with_note(args.clone()))
+                .await
+            {
                 Err(not_yours) if not_yours.code == "not_yours" => return Err(not_yours),
                 Err(_) => return Err(e),
                 // It was the caller's after all (a race): carry on from the
                 // release.
                 Ok(released) if released["state"] != "cleaning" => return Ok(released),
-                Ok(released) => released,
+                Ok(released) => {
+                    noted = true;
+                    released
+                }
             }
         }
         Err(e) => return Err(e),
@@ -634,7 +661,10 @@ pub async fn finish(client: &Client, caller: &Caller, lease: &str) -> Result<Val
     match view["state"].as_str() {
         Some("ended") => return Err(no_live_lease(lease)),
         Some("held" | "paused" | "offered") => {
-            view = client.call("release", caller, args.clone()).await?;
+            view = client
+                .call("release", caller, with_note(args.clone()))
+                .await?;
+            noted = true;
         }
         _ => {}
     }
@@ -645,7 +675,11 @@ pub async fn finish(client: &Client, caller: &Caller, lease: &str) -> Result<Val
         .call(
             "confirm",
             caller,
-            json!({ "lease_id": lease, "how": "clean" }),
+            if noted {
+                json!({ "lease_id": lease, "how": "clean" })
+            } else {
+                with_note(json!({ "lease_id": lease, "how": "clean" }))
+            },
         )
         .await?;
     client.call("get_lease", caller, args).await
@@ -986,7 +1020,7 @@ async fn spawn_command(
                     program.to_string_lossy()
                 )
             });
-            finish(client, caller, lease_id).await?;
+            finish(client, caller, lease_id, None).await?;
             Ok(None)
         }
     }
@@ -1118,7 +1152,7 @@ fn unit_env(settings: &Value) -> Vec<(String, String)> {
 /// confirmed on exit 0, else ended at once with the unit dirty.
 async fn give_back(client: &Client, caller: &Caller, lease_id: &str, code: u8) {
     let given_back = if code == 0 {
-        finish(client, caller, lease_id).await.map(drop)
+        finish(client, caller, lease_id, None).await.map(drop)
     } else {
         client
             .call(

@@ -141,7 +141,7 @@ impl Fixture {
 
     fn confirm(&mut self, who: &Caller, lease: &LeaseId, how: Confirm) {
         self.store
-            .tx(|tx| self.sched.confirm(tx, who, lease, how))
+            .tx(|tx| self.sched.confirm(tx, who, lease, how, None))
             .unwrap();
     }
 
@@ -746,7 +746,7 @@ mod audit_log {
                 .tx(|tx| f.sched.claim(tx, &caller("b"), &b_lease))
                 .unwrap();
             f.store
-                .tx(|tx| f.sched.release(tx, &caller("b"), &b_lease))
+                .tx(|tx| f.sched.release(tx, &caller("b"), &b_lease, None))
                 .unwrap();
             f.confirm(&caller("b"), &b_lease, Confirm::Clean);
             let got = f.audit_of("unit_returned");
@@ -772,7 +772,7 @@ mod audit_log {
                 .tx(|tx| f.sched.claim(tx, &caller("b"), &b_lease))
                 .unwrap();
             f.store
-                .tx(|tx| f.sched.release(tx, &caller("b"), &b_lease))
+                .tx(|tx| f.sched.release(tx, &caller("b"), &b_lease, None))
                 .unwrap();
             f.clock.set(T0 + 3 * MIN_MS);
             f.tick();
@@ -872,7 +872,7 @@ mod notice_delivery {
     impl Fixture {
         fn release(&mut self, who: &Caller, lease: &LeaseId) {
             self.store
-                .tx(|tx| self.sched.release(tx, who, lease))
+                .tx(|tx| self.sched.release(tx, who, lease, None))
                 .unwrap();
         }
 

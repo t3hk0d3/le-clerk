@@ -9,9 +9,9 @@ use clap::ValueEnum;
 use leclerk::model::{HealthSpec, ResourceType, allowed_builtins, placeholder_keys};
 use serde_json::{Value, json};
 
-use super::Ctx;
 use super::lease::lease_caller;
 use super::output::View;
+use super::{Ctx, UsageError};
 
 /// `clerk confirm`'s outcome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -207,12 +207,23 @@ fn state_text(v: &Value) -> String {
 ///
 /// # Errors
 /// The daemon's errors.
-pub async fn confirm(ctx: &Ctx, lease: &str, how: How) -> anyhow::Result<()> {
+pub async fn confirm(ctx: &Ctx, lease: &str, how: How, note: Option<&str>) -> anyhow::Result<()> {
     let how = match how {
         How::Clean => "clean",
+        How::Yielded if note.is_some() => {
+            return Err(UsageError(
+                "--note goes with `clean`: it is the state you leave the unit in. A yield                  leaves nothing to note."
+                    .to_owned(),
+            )
+            .into());
+        }
         How::Yielded => "yielded",
     };
-    on_lease(ctx, "confirm", lease, json!({ "how": how }), state_text).await
+    let mut extra = json!({ "how": how });
+    if let Some(note) = note {
+        extra["note"] = json!(note);
+    }
+    on_lease(ctx, "confirm", lease, extra, state_text).await
 }
 
 /// `clerk interruptible <lease> on|off`.

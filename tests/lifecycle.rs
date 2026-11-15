@@ -176,7 +176,7 @@ impl Fixture {
     }
 
     fn release(&mut self, who: &Caller, lease: &LeaseId) -> Result<Lease, SchedulerError> {
-        self.store.tx(|tx| self.sched.release(tx, who, lease))
+        self.store.tx(|tx| self.sched.release(tx, who, lease, None))
     }
 
     fn confirm(
@@ -186,7 +186,7 @@ impl Fixture {
         how: Confirm,
     ) -> Result<(), SchedulerError> {
         self.store
-            .tx(|tx| self.sched.confirm(tx, who, lease, how))
+            .tx(|tx| self.sched.confirm(tx, who, lease, how, None))
             .map(drop)
     }
 
@@ -1713,6 +1713,353 @@ mod soft_expiry {
             let lease = overdue(&mut f);
             f.release(&agent("s1"), &lease).unwrap();
             assert_eq!(f.column::<String>(&lease, "cleanup_cause"), "released");
+        }
+    }
+}
+
+mod units {
+    use leclerk::error::ErrorCode;
+    use leclerk::model::UnitNote;
+
+    use super::*;
+
+    fn agent(session: &str) -> Caller {
+        Caller {
+            holder: HolderRef::AgentSession {
+                session_id: session.into(),
+            },
+            project: None,
+            override_reason: None,
+        }
+    }
+
+    /// The note on `board/u1`.
+    fn note_of(f: &mut Fixture) -> Option<UnitNote> {
+        f.with_tx(|tx| {
+            let row = leclerk::store::inventory::find_visible(tx, None, &rid("board"))
+                .unwrap()
+                .unwrap();
+            leclerk::store::inventory::find_unit(tx, row, &uid("u1"))
+                .unwrap()
+                .unwrap()
+                .note
+        })
+    }
+
+    fn release_noted(
+        f: &mut Fixture,
+        who: &Caller,
+        lease: &LeaseId,
+        note: Option<&str>,
+    ) -> Result<Lease, SchedulerError> {
+        f.store.tx(|tx| f.sched.release(tx, who, lease, note))
+    }
+
+    fn confirm_noted(
+        f: &mut Fixture,
+        who: &Caller,
+        lease: &LeaseId,
+        note: Option<&str>,
+    ) -> Result<(), SchedulerError> {
+        f.store
+            .tx(|tx| f.sched.confirm(tx, who, lease, Confirm::Clean, note))
+            .map(drop)
+    }
+
+    fn note_unit(
+        f: &mut Fixture,
+        who: &Caller,
+        text: &str,
+    ) -> Result<Option<UnitNote>, SchedulerError> {
+        f.store
+            .tx(|tx| f.sched.note_unit(tx, who, &rid("board"), &uid("u1"), text))
+    }
+
+    /// `s1` holds `board/u1` for "flashing v2".
+    fn held(f: &mut Fixture) -> LeaseId {
+        f.seed("board", &["u1"]);
+        f.grant(
+            &agent("s1"),
+            req("board", 10 * MIN, Priority::Normal, "flashing v2"),
+        )
+        .lease_id
+    }
+
+    mod note {
+        use super::*;
+
+        mod on_release_with_a_note {
+            use super::*;
+
+            #[test]
+            fn sets_the_note_with_the_lease_purpose_and_time() {
+                let mut f = fixture();
+                let lease = held(&mut f);
+                f.at(T0 + 5 * SEC);
+                release_noted(&mut f, &agent("s1"), &lease, Some("on v0.6.0")).unwrap();
+                assert_eq!(
+                    note_of(&mut f),
+                    Some(UnitNote {
+                        text: "on v0.6.0".into(),
+                        by: "flashing v2".into(),
+                        at: T0 + 5 * SEC,
+                    })
+                );
+            }
+
+            #[test]
+            fn names_the_holder_kind_when_the_purpose_is_empty() {
+                let mut f = fixture();
+                f.seed("board", &["u1"]);
+                let g = f.grant(&agent("s1"), req("board", 10 * MIN, Priority::Normal, ""));
+                release_noted(&mut f, &agent("s1"), &g.lease_id, Some("idle")).unwrap();
+                assert_eq!(note_of(&mut f).unwrap().by, "an agent");
+            }
+
+            #[test]
+            fn never_names_a_session_id() {
+                let mut f = fixture();
+                let lease = held(&mut f);
+                release_noted(&mut f, &agent("s1"), &lease, Some("x")).unwrap();
+                assert!(!note_of(&mut f).unwrap().by.contains("s1"));
+            }
+
+            #[test]
+            fn an_empty_text_clears_the_note() {
+                let mut f = fixture();
+                let lease = held(&mut f);
+                note_unit(&mut f, &agent("s1"), "old state").unwrap();
+                release_noted(&mut f, &agent("s1"), &lease, Some("")).unwrap();
+                assert_eq!(note_of(&mut f), None);
+            }
+
+            #[test]
+            fn no_note_leaves_the_existing_one() {
+                let mut f = fixture();
+                let lease = held(&mut f);
+                note_unit(&mut f, &agent("s1"), "old state").unwrap();
+                release_noted(&mut f, &agent("s1"), &lease, None).unwrap();
+                assert_eq!(note_of(&mut f).unwrap().text, "old state");
+            }
+
+            #[test]
+            fn over_500_characters_is_refused_and_the_lease_stays_held() {
+                let mut f = fixture();
+                let lease = held(&mut f);
+                let err = release_noted(&mut f, &agent("s1"), &lease, Some(&"x".repeat(501)))
+                    .unwrap_err();
+                assert_eq!(err.code(), "note_too_long");
+                assert_eq!(f.state(&lease), "held");
+                assert_eq!(note_of(&mut f), None);
+            }
+
+            #[test]
+            fn exactly_500_characters_is_accepted() {
+                let mut f = fixture();
+                let lease = held(&mut f);
+                release_noted(&mut f, &agent("s1"), &lease, Some(&"x".repeat(500))).unwrap();
+                assert_eq!(note_of(&mut f).unwrap().text.chars().count(), 500);
+            }
+
+            #[test]
+            fn counts_characters_not_bytes() {
+                let mut f = fixture();
+                let lease = held(&mut f);
+                release_noted(&mut f, &agent("s1"), &lease, Some(&"é".repeat(500))).unwrap();
+                assert!(note_of(&mut f).is_some());
+            }
+        }
+
+        mod on_confirm_clean_with_a_note {
+            use super::*;
+
+            #[test]
+            fn sets_the_note_as_the_release_does() {
+                let mut f = fixture();
+                let lease = held(&mut f);
+                release_noted(&mut f, &agent("s1"), &lease, None).unwrap();
+                f.at(T0 + 9 * SEC);
+                confirm_noted(&mut f, &agent("s1"), &lease, Some("wiped, v0.6.0")).unwrap();
+                assert_eq!(
+                    note_of(&mut f),
+                    Some(UnitNote {
+                        text: "wiped, v0.6.0".into(),
+                        by: "flashing v2".into(),
+                        at: T0 + 9 * SEC,
+                    })
+                );
+            }
+
+            #[test]
+            fn over_500_characters_is_refused_and_cleanup_stays_open() {
+                let mut f = fixture();
+                let lease = held(&mut f);
+                release_noted(&mut f, &agent("s1"), &lease, None).unwrap();
+                let err = confirm_noted(&mut f, &agent("s1"), &lease, Some(&"x".repeat(501)))
+                    .unwrap_err();
+                assert_eq!(err.code(), "note_too_long");
+                assert_eq!(f.state(&lease), "cleaning");
+            }
+        }
+
+        mod on_unit_note_by_the_holder {
+            use super::*;
+
+            #[test]
+            fn sets_the_note_and_returns_it() {
+                let mut f = fixture();
+                held(&mut f);
+                let note = note_unit(&mut f, &agent("s1"), "serial console on").unwrap();
+                assert_eq!(note, note_of(&mut f));
+                assert_eq!(note.unwrap().by, "flashing v2");
+            }
+
+            #[test]
+            fn replaces_an_earlier_note() {
+                let mut f = fixture();
+                held(&mut f);
+                note_unit(&mut f, &agent("s1"), "first").unwrap();
+                note_unit(&mut f, &agent("s1"), "second").unwrap();
+                assert_eq!(note_of(&mut f).unwrap().text, "second");
+            }
+
+            #[test]
+            fn an_empty_text_clears_the_note() {
+                let mut f = fixture();
+                held(&mut f);
+                note_unit(&mut f, &agent("s1"), "first").unwrap();
+                assert_eq!(note_unit(&mut f, &agent("s1"), "").unwrap(), None);
+                assert_eq!(note_of(&mut f), None);
+            }
+
+            #[test]
+            fn over_500_characters_is_refused() {
+                let mut f = fixture();
+                held(&mut f);
+                let err = note_unit(&mut f, &agent("s1"), &"x".repeat(501)).unwrap_err();
+                assert_eq!(err.code(), "note_too_long");
+            }
+
+            #[test]
+            fn is_audited() {
+                let mut f = fixture();
+                held(&mut f);
+                note_unit(&mut f, &agent("s1"), "first").unwrap();
+                let log = f.with_tx(|tx| audit::list(tx, &audit::AuditFilter::default()).unwrap());
+                assert!(log.iter().any(|e| e.action == "unit_noted"), "{log:?}");
+            }
+        }
+
+        mod on_unit_note_by_the_user {
+            use super::*;
+
+            #[test]
+            fn sets_the_note_written_by_user_on_a_free_unit() {
+                let mut f = fixture();
+                f.seed("board", &["u1"]);
+                f.at(T0 + SEC);
+                note_unit(&mut f, &caller("me"), "left on a bench").unwrap();
+                assert_eq!(
+                    note_of(&mut f),
+                    Some(UnitNote {
+                        text: "left on a bench".into(),
+                        by: "user".into(),
+                        at: T0 + SEC,
+                    })
+                );
+            }
+        }
+
+        mod on_unit_note_by_an_agent_not_holding_the_unit {
+            use super::*;
+
+            #[test]
+            fn refuses_not_holder_on_a_free_unit() {
+                let mut f = fixture();
+                f.seed("board", &["u1"]);
+                let err = note_unit(&mut f, &agent("s1"), "mine").unwrap_err();
+                assert_eq!(err.code(), "not_holder");
+                assert_eq!(note_of(&mut f), None);
+            }
+
+            #[test]
+            fn refuses_not_holder_on_another_agents_unit() {
+                let mut f = fixture();
+                held(&mut f);
+                let err = note_unit(&mut f, &agent("s2"), "mine").unwrap_err();
+                assert_eq!(err.code(), "not_holder");
+            }
+
+            #[test]
+            fn refuses_not_holder_after_the_lease_ended() {
+                let mut f = fixture();
+                let lease = held(&mut f);
+                release_noted(&mut f, &agent("s1"), &lease, None).unwrap();
+                confirm_noted(&mut f, &agent("s1"), &lease, None).unwrap();
+                let err = note_unit(&mut f, &agent("s1"), "late").unwrap_err();
+                assert_eq!(err.code(), "not_holder");
+            }
+
+            #[test]
+            fn refuses_not_found_for_an_unknown_unit() {
+                let mut f = fixture();
+                held(&mut f);
+                let err = f
+                    .store
+                    .tx(|tx| {
+                        f.sched
+                            .note_unit(tx, &agent("s1"), &rid("board"), &uid("zz"), "x")
+                    })
+                    .unwrap_err();
+                assert_eq!(err.code(), "not_found");
+            }
+        }
+    }
+
+    mod grant_and_status {
+        use super::*;
+
+        #[test]
+        fn a_grant_shows_the_note_present_at_grant_time() {
+            let mut f = fixture();
+            let lease = held(&mut f);
+            release_noted(&mut f, &agent("s1"), &lease, Some("on v0.6.0")).unwrap();
+            confirm_noted(&mut f, &agent("s1"), &lease, None).unwrap();
+            f.at(T0 + 3 * SEC);
+            let g = f.grant(&agent("s2"), req("board", MIN, Priority::Normal, "next"));
+            assert_eq!(
+                g.unit_note,
+                Some(UnitNote {
+                    text: "on v0.6.0".into(),
+                    by: "flashing v2".into(),
+                    at: T0,
+                })
+            );
+        }
+
+        #[test]
+        fn a_grant_of_a_unit_without_a_note_shows_none() {
+            let mut f = fixture();
+            f.seed("board", &["u1"]);
+            let g = f.grant(&agent("s1"), req("board", MIN, Priority::Normal, "x"));
+            assert_eq!(g.unit_note, None);
+        }
+
+        #[test]
+        fn status_shows_the_note_with_its_writer_and_time() {
+            let mut f = fixture();
+            f.seed("board", &["u1"]);
+            note_unit(&mut f, &caller("me"), "left on a bench").unwrap();
+            let status = f
+                .store
+                .tx(|tx| {
+                    f.sched
+                        .status(tx, &caller("me"), leclerk::inventory::View::All)
+                })
+                .unwrap();
+            let unit = &status.resources[0].units[0];
+            assert_eq!(unit.unit_note.as_ref().unwrap().text, "left on a bench");
+            assert_eq!(unit.unit_note.as_ref().unwrap().by, "user");
         }
     }
 }
