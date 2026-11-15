@@ -20,9 +20,9 @@ code's class.
 
 | Exit | Codes | What to do |
 |------|-------|------------|
-| 2 usage | `usage_error`, `invalid_request`, `invalid_argument`, `invalid_id`, `invalid_settings`, `invalid_tag`, `too_many_tags`, `conflicting_tag_edit`, `description_multiline`, `description_too_long`, `usage_too_long`, `unknown_placeholder`, `health_empty`, `health_blank_command`, `health_check_not_allowed`, `settings_type_mismatch`, `settings_empty_field`, `settings_zero_port`, `extend_not_later`, `no_such_directory`, `agent_unidentified` | Fix the command as the message says; limits are in [concepts.md](concepts.md#limits). |
+| 2 usage | `usage_error`, `invalid_request`, `invalid_argument`, `invalid_id`, `invalid_settings`, `invalid_tag`, `too_many_tags`, `conflicting_tag_edit`, `description_multiline`, `description_too_long`, `note_too_long`, `invalid_pid`, `usage_too_long`, `unknown_placeholder`, `health_empty`, `health_blank_command`, `health_check_not_allowed`, `settings_type_mismatch`, `settings_empty_field`, `settings_zero_port`, `extend_not_later`, `no_such_directory`, `agent_unidentified` | Fix the command as the message says; limits are in [concepts.md](concepts.md#limits). |
 | 3 not found | `not_found`, `unknown_method` | Check the id with `clerk resources`, `clerk leases` or `clerk queue`. |
-| 4 refused | `busy`, `already_exists`, `already_held`, `no_units`, `retiring`, `bad_state`, `extend_refused`, `extension_used`, `not_holder`, `not_yours`, `session_not_hosted`, `device_absent`, `scope_not_allowed`, `override_required`, `confirmation_required`, `aborted`, `duplicate_in_scope`, `ambiguous_duplicate`, `link_conflict`, `borrower_not_overrun`, `id_clash`, `import_clash`, `not_directly_linked` | The message says why; see below for the common ones. |
+| 4 refused | `busy`, `already_exists`, `already_held`, `no_units`, `retiring`, `bad_state`, `extend_refused`, `extension_used`, `not_holder`, `not_yours`, `session_not_hosted`, `scope_not_allowed`, `override_required`, `confirmation_required`, `aborted`, `duplicate_in_scope`, `ambiguous_duplicate`, `link_conflict`, `borrower_not_overrun`, `id_clash`, `import_clash`, `not_directly_linked` | The message says why; see below for the common ones. |
 | 5 daemon | `daemon_unavailable`, `daemon_unresponsive`, `daemon_already_running`, `daemon_restarting`, `daemon_stopping`, `protocol_mismatch`, `engine_unavailable`, `store_too_new`, `socket_path_too_long` | See below. |
 | 1 internal | `internal_error`, `database_error`, `corrupt_database`, `migration_error`, `io_error`, `json_error`, `bad_response` | Check the daemon log; `clerk admin doctor`. |
 
@@ -49,10 +49,6 @@ Code. The clerk needs Linux: it reads `/proc`.
 command is not an admin tool. `clerk leases --mine` shows yours. To end
 someone else's lease use `clerk release <lease> --force` (agents need
 `--override "<reason>"`).
-
-**`device_absent` (4).** `acquire --skip-checks` vouches for a device, but
-nothing exists at the unit's path: it is unplugged or the path is wrong.
-Fix the unit with `clerk unit update … --path`.
 
 **`override_required` (4).** An agent called something that needs the user's
 word. The list is in [cli.md](cli.md#the-daemon). Ask the user, then repeat

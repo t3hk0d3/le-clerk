@@ -11,8 +11,7 @@ Every result is Markdown: labelled fields (IDs, times with how far away,
 a `usage` field), what happened, and a last line `Next: …`
 with the step the clerk expects. Errors start `## Error: <code>`, then a
 message ending with the next step, then their details (e.g. who is
-waiting). Follow `Next:`. To process a result in a script (`jq`,
-`python3`), add `--json`: it prints the same result as JSON.
+waiting). Follow `Next:`. Piping to `jq` or `python`? Add `--json`.
 
 **Never coordinate resources by messaging other agents.** No "are you done
 with the board?" messages, no claiming in chat or files. The clerk is the
@@ -24,8 +23,9 @@ only place leases are taken, queued, yielded and returned.
    Nothing fits: it is not registered; read [registering.md](registering.md).
 2. **Lease it before you touch it:**
    `clerk acquire <resource> --for 30m --purpose "flash and test OTA"`
-   (`<resource>/<unit>` for a specific unit). Declare an honest duration and a
-   purpose others can read; `--interruptible` for long work you can pause.
+   (`<resource>/<unit>` for a specific unit). `--for` may be left out (1h
+   default), but declare an honest duration and a purpose others can read;
+   `--interruptible` for long work you can pause.
 3. **Granted** (exit 0): read the grant's descriptions and `usage` before
    using the unit: how to connect, gotchas, what "clean" means. A unit handed
    over without confirmed cleanup is marked dirty (or abandoned by its previous
@@ -35,7 +35,26 @@ only place leases are taken, queued, yielded and returned.
    the clerk claims the offer for you and wakes you when your turn comes, so
    carry on or end your turn. An offer arrives already claimed: run
    `clerk leases --mine` and read its usage before you touch the unit.
-5. **Done:** clean up as the usage says, then `clerk release <lease>`.
+5. **Done:** clean up as the usage says, then
+   `clerk release <lease> --note "<state you leave it in>"`. The state
+   of the board (firmware on it, what is wired) goes in `--note`, never in the
+   unit's description, which says what the unit is.
+6. **Who used it before:** `clerk history <resource>/<unit>` shows past
+   holders and the notes they left.
+
+## Long unattended runs (soaks, containers, benches)
+
+Your lease ends with your session, not with the bench. Start the bench
+first, then `clerk acquire <resource>/<unit> --held-by 4242` (its pid), or
+`clerk hand <lease> --pid 4242` for a lease you hold. The lease lives as long
+as that process: it never expires or passes on while it runs, and ends
+when it exits. For a container use its host pid
+(`docker inspect -f '{{.State.Pid}}'`). Release it with a `--note` when you
+are done with the bench.
+
+**Your own bench or container already has the device open?** Repeat the same
+`clerk acquire` with `--skip-checks` (it upgrades your queued request).
+Use `--skip-checks`, never `--override`, for that.
 
 ## How the clerk reaches you
 

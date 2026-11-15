@@ -6,7 +6,9 @@ with a `Next:` line; follow it.
 ## Asking
 
 - `clerk acquire <resource> --for <d> --purpose "<text>"`: any free unit;
-  `<resource>/<unit>` for a specific one. `<d>` is `<n>s|m|h|d`.
+  `<resource>/<unit>` for a specific one. `<d>` is `<n>s|m|h|d`. Without
+  `--for` you get the default (1h, shown as "1h (default)"); declare what you
+  expect to need anyway.
 - `--interruptible`: long work you can pause and resume (soak tests, long
   benchmarks). Others may borrow the unit while you pause; your clock stops
   meanwhile.
@@ -16,10 +18,16 @@ with a `Next:` line; follow it.
   open, a port your server already listens on): the unit's health check
   sees it busy and your request would wait forever. Lease that one unit
   with `clerk acquire <resource>/<unit> --for <d> --skip-checks`: no gap,
-  no restart. Never stop the job to lease it (another agent could take the
+  no restart. If you already queued for it, repeat the same acquire with
+  `--skip-checks`: it upgrades the queued request and keeps its place. An
+  opener that is your own process (a descendant of your Claude Code process)
+  does not block you anyway, and the grant says so. Never use `--override`
+  for this. Never stop the job to lease it (another agent could take the
   unit in between), and never use `--skip-checks` to get past a check that
   says something is wrong. It never takes a unit from a lease holder, and
   it is audited.
+- A device missing at its path (reached another way, e.g. over the network)
+  is granted with `--skip-checks` and a warning.
 - `clerk claim <lease>` claims an offer by hand (the clerk normally does).
 - Exit 6 means queued, not failed. Asking again for the same target
   returns your existing request instead of a second one; `clerk cancel` it
@@ -70,6 +78,33 @@ cleanup (or abandoned the unit). Check the unit's state before you use it.
   unknown state, release with `--cleanup` and do not confirm: the next holder
   is warned.
 - `clerk interruptible <lease> on|off` changes interruptibility later.
+- `--note "<text>"` on `release` or `clerk confirm <lease> clean` records the
+  state you leave the unit in (up to 500 characters; an empty text clears
+  it). `clerk unit note <resource>/<unit> "<text>"` sets it while you hold
+  the unit. It shows in the next grant, `clerk resource show`, `clerk status`,
+  `clerk leases --mine` and `clerk history`. Keep descriptions for what the
+  unit is (200 characters).
+- `clerk history <resource>[/<unit>] --limit 5`: past leases, newest first,
+  with start, end, how it ended, dirty flag, note, and the holder as you, an
+  agent of this project, another agent, a process or the user.
+
+## Benches that outlive you
+
+- `clerk acquire <resource>/<unit> --held-by 4242 --purpose "48h soak"`
+  leases straight to a running process; `clerk hand <lease> --pid 4242`
+  gives a lease you hold to one. Start the bench first. A container's pid is
+  `docker inspect -f '{{.State.Pid}}' <name>`. Kernel threads and pid 1 are
+  refused.
+- The lease follows the process: it never expires or passes on while the
+  process runs, even past its end with someone waiting (they see "held by a
+  running process"). When it exits the lease ends, unconfirmed, and the unit
+  is marked dirty. A process-held lease is not interruptible (`--held-by`
+  with `--interruptible` is a usage error; handing an interruptible lease
+  turns it off and says so), and `clerk attach` is refused. A borrowed
+  lease cannot be handed.
+- Notices about it reach the handing session while it is alive. You, the
+  user or any agent of the lease's project may release, extend or note it;
+  others need `--override`. Release it with `--note` when the bench is done.
 
 ## Sessions
 

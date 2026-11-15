@@ -21,6 +21,7 @@ clerk unit add <resource> <unit> [--scope …] [--description …] [-f <path>] \
 clerk unit update <resource> <unit> …         # the same flags; unset settings are kept
 clerk unit retire <resource> <unit> [--scope …]   # removed once its lease ends
 clerk unit remove <resource> <unit> [--scope …]   # a free unit, now
+clerk unit note <resource> <unit> <text>      # the state you leave the unit in; "" clears it
 ```
 
 `resource create|update` and `unit add|update` also read their fields from a
@@ -51,30 +52,38 @@ An agent may not name a scope on `resource show|update|delete` or
 works on what its project sees.
 
 Limits: ids match `^[a-z0-9][a-z0-9._-]{0,62}$`; a description is one line of
-at most 200 characters; a resource has at most 16 tags, each 1 to 32 lowercase
+at most 200 characters (what the unit *is*; state goes in a note); a resource has at most 16 tags, each 1 to 32 lowercase
 letters, digits or `-`, starting with a letter or digit; usage is at most 4096
-bytes. Violations are usage errors (exit 2).
+bytes; a unit note is at most 500 characters (`note_too_long`). Violations
+are usage errors (exit 2).
+
+Wherever a command takes `<resource> <unit>` (`unit update|retire|remove|note`)
+it also takes `<resource>/<unit>`, and `resource show <resource>/<unit>`
+shows that one unit.
 
 ## Leasing
 
 ```sh
-clerk acquire <resource>[/<unit>] --for <d> [--purpose …] [--interruptible] \
-  [--priority low|normal|high] [--skip-checks] [--wait | --no-wait]
-clerk run <resource>[/<unit>] --for <d> [lease options] [--wait] -- <command>…
+clerk acquire <resource>[/<unit>] [--for <d>] [--purpose …] [--interruptible] \
+  [--priority low|normal|high] [--skip-checks] [--held-by <pid>] [--wait | --no-wait]
+clerk run <resource>[/<unit>] [--for <d>] [lease options] [--wait] -- <command>…
+clerk hand <lease> --pid <pid>                # give a lease to a running process
 clerk attach <lease>                          # live view again (claims an offer)
 clerk claim <lease>                           # claim an offer
 clerk cancel <request>
 clerk extend <lease> --for <d>                # new end: now + d
 clerk extend <lease> --cleanup                # the one cleanup extension
-clerk release <lease> [--cleanup]
-clerk confirm <lease> clean|yielded
+clerk release <lease> [--cleanup] [--note <text>]
+clerk confirm <lease> clean|yielded [--note <text>]
 clerk interruptible <lease> on|off
 clerk yield <lease> --refuse
 clerk reclaim <lease>
 clerk wait [--follow] [--once] [--timeout <d>]
 ```
 
-Durations are `<n>s|m|h|d`, up to 30 days.
+Durations are `<n>s|m|h|d`, up to 30 days. `--for` may be left out on
+`acquire` and `run`: the lease gets `default_duration` from the config (3600
+s), and the grant says "1h (default)". Declare an honest duration anyway.
 
 - **`acquire`** on a terminal shows a live view: the queue position, then
   the grant and notices. Ctrl+C releases (or cancels while queued), Ctrl+]
@@ -82,6 +91,33 @@ Durations are `<n>s|m|h|d`, up to 30 days.
   exits 6; with `--wait` it waits for the grant. **`--wait` is refused in an
   agent session** (usage error): an agent acquires, and the clerk wakes it
   when its turn comes.
+- **`--skip-checks`** grants a specific unit (`<resource>/<unit>`) without
+  its health checks: you vouch for it. It never takes a unit from a lease
+  holder and is audited. A repeat `acquire` with `--skip-checks` for a
+  request already queued upgrades that request, keeping its place and
+  re-checking at once (an offer already made stands). On a `device` unit
+  whose path is missing it grants with a warning ("not present at <path>;
+  reach it another way").
+- **`--note`** (on `release` and `confirm … clean`, or `clerk unit note`) records the state you
+  leave the unit in, for the next holder: up to 500 characters, with its
+  writer and time; an empty text clears it. Only the unit's holder or the
+  user may set it. It shows in grants, `resource show`, `status`,
+  `leases --mine` and `history`.
+- **`hand` and `--held-by`** give a lease to a running process (a bench or
+  container, by its host pid; for a container
+  `docker inspect -f '{{.State.Pid}}' <name>`). `hand` takes a live lease of
+  yours; `acquire --held-by` leases straight to the process, but only when
+  granted at once (a queued request stays yours: `hand` the lease later).
+  The lease then follows the process: it never expires or passes to
+  another holder while the process runs, even past its end with someone
+  waiting (their `blocked_by` names the process), and it ends, unit dirty
+  (`holder_gone`), when the process exits or its pid is reused. It is never
+  interruptible (`--held-by` with `--interruptible` is a usage error;
+  `hand` turns it off and says so), `attach` on it is refused, a borrowed
+  lease cannot be handed, and pid 1, the daemon and kernel threads are
+  refused (`invalid_pid`). The handing session gets the notices while it is
+  alive. The user, the handing session and any agent session of the lease's
+  project may release, extend or note it; others need `--override`.
 - **`--interruptible`** (on `acquire` and `run`) is for agent sessions only;
   anyone else gets a usage error. Leases from the command line are never
   interrupted.
@@ -113,13 +149,21 @@ Durations are `<n>s|m|h|d`, up to 30 days.
 ## Looking around
 
 ```sh
-clerk status                  # every unit: holder, queue, health, dirty flag
+clerk status [<resource>[/<unit>]]   # every unit, or one resource or unit: holder, queue, health, dirty flag, note
+clerk history <resource>[/<unit>] [--limit n]   # who used it before and what they left
 clerk leases [--mine]         # live leases (--mine: this agent session's)
 clerk queue <resource>
 clerk log [--since <when>] [--actor <holder>] [--action …] [--limit n] [--wide]
 clerk promotions
 clerk approve <promotion> [--as <id>]
 ```
+
+`history` shows each unit's live and past leases, newest first (10 per unit,
+`--limit` 1 to 100): start, end, how it ended, the dirty flag and the note.
+The holder shows as `you`, `an agent of this project`, `another agent`, `a
+process` or `the user`; purposes only where `blocked_by` would show them; no
+session ids. A project resource asked from another project is `not_found`.
+Agents may run it without `--override`.
 
 `log --since` takes `<n>s|m|h|d` ago (`2h`) or an RFC 3339 time; `--actor` takes
 `session:<id>`, `pid:<pid>` or `user:<tag>`. Agents need `--override` for `log`,
@@ -217,7 +261,7 @@ clerk hook <event>            # the Claude Code hooks call this; see claude-code
 | 1 | internal failure |
 | 2 | usage error (bad flag, bad value) |
 | 3 | not found |
-| 4 | refused or conflict (`busy`, `not_yours`, `session_not_hosted`, `device_absent`, `override_required`, …) |
+| 4 | refused or conflict (`busy`, `not_yours`, `session_not_hosted`, `override_required`, …) |
 | 5 | daemon unavailable, unresponsive, speaking another protocol, already running, or its store newer than this build (`store_too_new`) |
 | 6 | queued (non-interactive `acquire`, or an agent's `run` without `--wait`) |
 | 130 | interactive `acquire` or `attach` ended by Ctrl+C |

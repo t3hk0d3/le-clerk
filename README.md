@@ -78,6 +78,10 @@ the board, and the agent carries on. No polling, no messages between agents.
   marked interruptible so an urgent short job can borrow the board and give
   it back. And when you say so, an agent can take a board anyway, with the
   reason in the audit log.
+- **Benches and hand-back notes.** A soak or container can hold its lease
+  past the agent's session (`clerk hand <lease> --pid <pid>`), and the state
+  a holder leaves a board in goes in a note the next grant shows.
+  `clerk history` says who used it before.
 - **Health checks before every grant.** "The device exists and nobody has
   the port open", "something listens on this port", or your own script. A
   board stuck in a bootloader is skipped, not handed out.

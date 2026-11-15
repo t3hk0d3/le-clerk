@@ -22,7 +22,12 @@ board" can be served by either.
 ### Descriptions, tags and usage
 
 - **Descriptions:** one line for the resource, one per unit ("left port,
-  blue sticker").
+  blue sticker"): what the thing *is*, never its current state.
+- **Notes:** the state the last holder left a unit in ("on release v0.6.0,
+  erased"), set with `--note` on `release` or `confirm … clean`, or
+  `clerk unit note`. One per unit, up to 500 characters, with its writer and
+  age; an empty text clears it. The next grant, `resource show`, `status`
+  and `history` show it.
 - **Tags:** what it is and what it can do (`esp32`, `esp32c6`, `thread`).
   `clerk resources --tag esp32c6` finds resources carrying every given tag.
   Tags help find a resource; they never lease "anything tagged X".
@@ -42,11 +47,12 @@ board" can be served by either.
 ## Limits
 
 - Resource and unit ids: `^[a-z0-9][a-z0-9._-]{0,62}$`.
-- Descriptions: one line, at most 200 characters.
+- Descriptions: one line, at most 200 characters. Unit notes: at most 500.
 - Tags: at most 16 per resource, each 1 to 32 characters (lowercase letters,
   digits and `-`, starting with a letter or digit).
 - Usage: at most 4096 bytes.
 - Durations (`--for`): `<n>s|m|h|d`, whole n of at least 1, up to 30 days.
+  Left out, `default_duration` applies (1 h).
 
 ## Scopes
 
@@ -100,7 +106,14 @@ Custom checks run with only `HOME`, `PATH`, `XDG_*`, `CLERK_HOME`, `LANG`,
 If a unit is busy because **your own** running job uses it (a bench that
 already has the port open), lease that unit with `--skip-checks` instead of
 stopping the job; it never takes a unit from a lease holder, and it is
-logged.
+logged. A repeat `acquire` with `--skip-checks` upgrades a request already
+queued. For an agent the `not-open` check already lets its own processes
+through: an opener that is the agent's Claude Code process, one of its
+descendants, or a process holding another of the session's leases does not
+count, and the grant says the unit is open by the agent's own process. An
+opener elsewhere, or one whose ancestry cannot be read, still blocks, and
+`blocked_by` names its pid and command. `--skip-checks` also grants a device
+missing at its path, with a warning.
 
 ## The lease lifecycle
 
@@ -126,6 +139,10 @@ logged.
    ended by `clerk confirm <lease> clean`; `clerk extend <lease> --cleanup`
    adds one more window (`cleanup_extension`, 2 minutes), once. A hand-over without
    confirmed cleanup marks the unit **dirty**, and the next holder is told.
+   `--note` on a release records the state the unit is left in.
+
+`clerk history <resource>[/<unit>]` shows who used a unit before, how each
+lease ended and what they left.
 
 ### Priority
 
@@ -166,6 +183,12 @@ word, so this stops mistakes, not a hostile process.
   `/clear` and quitting release at once. Subagents share their parent's
   leases. See [Claude Code](claude-code.md).
 - **`clerk run`:** the lease lives exactly as long as the command.
+- **A bench or container:** unattended runs (soaks, benchmarks) outlive the
+  session that leased the board. `clerk hand <lease> --pid <pid>` or
+  `clerk acquire … --held-by <pid>` gives the lease to the running process
+  (a container's host pid). It then lives as long as the process, never
+  expires or passes to another holder while it runs, and ends with the
+  unit dirty when the process exits. Release it with a note when done.
 - **`clerk acquire` on a terminal:** Ctrl+C releases, Ctrl+] detaches; a
   detached lease lives until released or expired.
 

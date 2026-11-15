@@ -148,6 +148,21 @@ hook is the exception: it runs on in the background, for up to 24.8 days.
   protocol change ends running waits with `protocol_mismatch` until you run
   `clerk daemon restart`.
 
+### Benches that outlive the session
+
+A soak or container outlives the Claude Code session that leased the board.
+The agent starts the bench, then `clerk acquire <resource>/<unit> --held-by
+<pid>` (or `clerk hand <lease> --pid <pid>`); the lease then follows that
+process (a container's host pid, from `docker inspect -f
+'{{.State.Pid}}'`) and neither expires nor passes on while it runs. The
+handing session gets the notices while it lives; after it ends they stay
+pending and `clerk leases` shows them to you. A bench that already holds the
+device open does not block its own agent's `acquire` (the `not-open` check
+passes for the agent's own processes); if it does queue, a repeat
+`acquire` with `--skip-checks` upgrades the request. The agent leaves the
+state of the board in `release --note`, and `clerk history` shows it to the
+next agent. The skill teaches all of this.
+
 ### Trust model
 
 The daemon's socket (`clerk.sock`, in a `0700` directory) is reachable only by

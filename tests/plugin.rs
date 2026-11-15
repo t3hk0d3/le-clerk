@@ -373,6 +373,47 @@ mod plugin {
             assert!(text.contains("--json") && text.contains("jq"), "SKILL.md");
         }
 
+        /// Spec 13.5: the line is verbatim and comes before the first command.
+        #[test]
+        fn says_the_json_line_verbatim_before_the_first_command() {
+            let (_, text) = frontmatter(&skill_file("SKILL.md"));
+            let line = "Piping to `jq` or `python`? Add `--json`.";
+            let at = text.find(line).expect("the verbatim json line");
+            let first = text.find("`clerk ").expect("a command");
+            assert!(at < first, "the line comes after the first command");
+        }
+
+        #[test]
+        fn teaches_notes_for_board_state_not_descriptions() {
+            let text = skill_file("SKILL.md");
+            assert!(text.contains("--note") && text.contains("description"));
+            assert!(text.contains("clerk release <lease> --note"), "SKILL.md");
+        }
+
+        #[test]
+        fn teaches_handing_a_lease_to_a_bench() {
+            let text = skill_file("SKILL.md");
+            for word in ["--held-by", "clerk hand", "--pid", "docker inspect"] {
+                assert!(text.contains(word), "SKILL.md lacks {word}");
+            }
+            assert!(skill_file("leasing.md").contains("docker inspect -f"));
+        }
+
+        #[test]
+        fn sends_own_processes_to_skip_checks_never_override() {
+            let text = skill_file("SKILL.md");
+            assert!(text.contains("--skip-checks"), "SKILL.md");
+            assert!(text.contains("never `--override`"), "SKILL.md");
+        }
+
+        #[test]
+        fn teaches_history_and_the_optional_duration() {
+            let text = skill_file("SKILL.md");
+            assert!(text.contains("clerk history"), "SKILL.md");
+            assert!(text.contains("1h"), "SKILL.md names the default");
+            assert!(skill_file("leasing.md").contains("clerk history"));
+        }
+
         #[test]
         fn says_results_are_markdown_ending_with_next_and_never_json() {
             let text = skill_file("SKILL.md");
