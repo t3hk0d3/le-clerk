@@ -90,9 +90,13 @@ new daemon themselves.
 queued goes overdue and stays held until someone queues for the unit; then the
 holder gets the cleanup window. See [concepts.md](concepts.md#the-lease-lifecycle).
 
-**No notices reach the agent.** A wait only runs while the agent is queued or
-holds an interruptible lease. Check `clerk leases --mine`; the SessionStart
-brief and the Stop hook say whether one is armed.
+**No notices reach the agent.** The plugin's `Stop` hook (`clerk hook watch`)
+starts watching when a turn ends while the session holds or waits for
+something; agents run no wait themselves. `clerk leases --mine` says whether
+the clerk is watching. If it never is: update the plugin and the binary
+together (an old plugin with a new binary leaves no watcher), and restart
+Claude Code. A turn that was interrupted starts no watcher until the next one
+ends. `claude -p` cannot be woken (see [claude-code.md](claude-code.md#known-issues)).
 
 **A hook seems to do nothing.** Hooks fail open and print nothing on
 errors. Run the daemon (`clerk daemon status`), check that `clerk` is on the

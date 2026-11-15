@@ -80,8 +80,8 @@ Checked with Claude Code 2.1.321.
 - Ask the session to "list the clerk's resources": it runs
   `clerk resources`.
 - `clerk daemon status` shows the daemon running.
-- Optional: to stop permission prompts, add `"Bash(clerk:*)"` (and
-  `"Monitor"`) to `permissions.allow` in your settings.
+- Optional: to stop permission prompts, add `"Bash(clerk:*)"` to
+  `permissions.allow` in your settings.
 - Agents need Claude Code 2.1.214 or later (it sets `CLAUDE_PID` for Bash
   commands); older versions get `agent_unidentified` when they lease.
 

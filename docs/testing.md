@@ -105,6 +105,15 @@ Afterwards: exit the sessions, `$T7/clerk-user.sh daemon stop`,
 7. **Plugin load.** With `--debug-file`, check the log for `Loading hooks
    from plugin: leclerk`, no hook schema error, the `clerk` skill listed,
    and `SessionEnd:… [clerk hook session-end] completed`.
+8. **A bench keeps its lease.** Ask a session to start a bench in the
+   background that holds a fake device open (`bash -c 'exec 3<DEV; exec
+   sleep 900' &`), lease the unit and hand the lease to the bench. Expect no
+   queueing behind its own bench, a `cli_process` holder in `clerk leases`,
+   the lease still held after the session exits, a second session's
+   `blocked_by` naming the process, and the lease ending (dirty,
+   `holder_gone`) within seconds of killing the bench.
+9. **Notes and history.** Release with `--note`; expect the next grant to
+   carry the note and `clerk history` to list the lease.
 
 ### Results
 
