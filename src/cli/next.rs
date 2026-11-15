@@ -521,6 +521,23 @@ pub fn note_list(command: &str, items: &[Value]) -> Option<(Vec<String>, String)
              with `clerk acquire <id> --for <d> --purpose <text>`."
                 .to_owned(),
         )),
+        "history" => {
+            let shown: usize = items
+                .iter()
+                .map(|u| u["leases"].as_array().map_or(0, Vec::len))
+                .sum();
+            Some((
+                vec![format!(
+                    "{} across {}, newest first; a unit's note says the state its last holder \
+                     left it in.",
+                    count(shown, "lease"),
+                    count(items.len(), "unit")
+                )],
+                "`clerk acquire <resource> --for <d> --purpose <text>` takes a unit; \
+                 `--limit <n>` shows more of the past."
+                    .to_owned(),
+            ))
+        }
         "queue" => {
             let summary: Vec<String> = items
                 .iter()

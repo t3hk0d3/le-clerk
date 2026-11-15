@@ -196,7 +196,7 @@ impl Scheduler {
         let now = self.now();
         for lease in leases::lapsed_offers(tx, horizon)? {
             // Never used, so there was nothing to clean.
-            leases::set_ended(tx, lease.row, EndCause::Unclaimed, true)?;
+            leases::set_ended(tx, lease.row, EndCause::Unclaimed, true, now)?;
             let unit = inventory_sql::unit_by_row(tx, lease.unit_row)?;
             if let (Some(dirty), Some(unit)) = (&lease.dirty, &unit)
                 && unit.dirty.is_none()

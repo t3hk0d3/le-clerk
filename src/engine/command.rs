@@ -293,6 +293,27 @@ pub struct UnitNoteArgs {
     pub text: String,
 }
 
+/// `unit_history`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryArgs {
+    pub resource: ResourceId,
+    /// Only this unit; every unit of the resource when absent.
+    #[serde(default)]
+    pub unit: Option<UnitId>,
+    /// At most this many leases per unit, 1 to [`HISTORY_MAX`]; 10 when
+    /// absent.
+    #[serde(default = "history_default")]
+    pub limit: u32,
+}
+
+/// The most leases per unit `unit_history` returns.
+pub const HISTORY_MAX: u32 = 100;
+
+fn history_default() -> u32 {
+    10
+}
+
 /// `request_cleanup_extension`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -502,6 +523,8 @@ commands! {
     UpdateUnit(UpdateUnitArgs) = "update_unit", read_only: false;
     /// Set or clear a unit's note.
     UnitNote(UnitNoteArgs) = "unit_note", read_only: false;
+    /// Who used a unit before: its live and past leases, newest first.
+    UnitHistory(HistoryArgs) = "unit_history", read_only: true;
     /// Remove a free unit.
     RemoveUnit(UnitArgs) = "remove_unit", read_only: false;
     /// Retire a unit (remove now, or once its lease ends).
@@ -634,6 +657,13 @@ impl Command {
                  unit, not for any unit of the resource",
             ));
         }
+        if let Self::UnitHistory(_, args) = self
+            && !(1..=HISTORY_MAX).contains(&args.limit)
+        {
+            return Err(ApiError::invalid_argument(format!(
+                "limit must be from 1 to {HISTORY_MAX}"
+            )));
+        }
         if matches!(self.caller().holder, HolderRef::AgentSession { .. })
             && let Some(what) = self.beyond_own_scopes()
         {
@@ -762,6 +792,10 @@ impl Command {
             Self::AddUnit(_, a) => resource(&a.resource),
             Self::UpdateUnit(_, a) => unit(&a.resource, &a.unit, &a.scope, false),
             Self::UnitNote(_, a) => unit(&a.resource, &a.unit, &None, false),
+            Self::UnitHistory(_, a) => match &a.unit {
+                Some(u) => unit(&a.resource, u, &None, false),
+                None => resource(&a.resource),
+            },
             Self::RemoveUnit(_, a) | Self::RetireUnit(_, a) => {
                 unit(&a.resource, &a.unit, &a.scope, false)
             }
@@ -878,6 +912,9 @@ impl Command {
             Self::UnitNote(who, a) => {
                 let note = sched.note_unit(tx, &who, &a.resource, &a.unit, &a.text)?;
                 encode(json!({ "unit_note": note }))
+            }
+            Self::UnitHistory(who, a) => {
+                encode(sched.unit_history(tx, &who, &a.resource, a.unit.as_ref(), a.limit)?)
             }
             Self::RemoveUnit(who, a) => {
                 let who = scoped(tx, who, a.scope.as_ref(), &a.resource)?;

@@ -794,6 +794,7 @@ mod tests {
             overran_sent: false,
             cleanup_confirmed: None,
             end_cause: None,
+            ended_at: None,
             cleanup_ending_sent: false,
             overdue: false,
         }

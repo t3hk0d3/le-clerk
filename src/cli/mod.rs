@@ -93,6 +93,15 @@ enum Command {
         /// `<resource>` or `<resource>/<unit>`.
         target: Option<String>,
     },
+    /// Who used a unit before and what they left: each unit's live and past
+    /// leases, newest first.
+    History {
+        /// `<resource>` or `<resource>/<unit>`.
+        target: String,
+        /// At most this many leases per unit (1 to 100).
+        #[arg(long, default_value_t = views::HISTORY_LIMIT_DEFAULT, value_name = "N")]
+        limit: u32,
+    },
     /// List resources, optionally only those carrying every given tag.
     Resources(views::TagFilter),
     /// Live leases (or with --mine, this agent session's leases).
@@ -229,6 +238,7 @@ impl Command {
             Self::Resource { action } => action.name(),
             Self::Unit { action } => action.name(),
             Self::Status { .. } => "status",
+            Self::History { .. } => "history",
             Self::Resources(_) => "resources",
             Self::Leases { .. } => "leases",
             Self::Queue { .. } => "queue",
@@ -487,6 +497,7 @@ async fn dispatch(ctx: &Ctx, command: Command) -> anyhow::Result<()> {
         Command::Resource { action } => inventory::resource(ctx, action).await,
         Command::Unit { action } => inventory::unit(ctx, action).await,
         Command::Status { target } => views::status(ctx, target.as_deref()).await,
+        Command::History { target, limit } => views::history(ctx, &target, limit).await,
         Command::Resources(filter) => views::resources(ctx, filter.tags).await,
         Command::Leases { mine } => views::leases(ctx, mine).await,
         Command::Queue { resource } => views::queue(ctx, &resource).await,

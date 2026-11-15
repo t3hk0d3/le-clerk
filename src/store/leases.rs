@@ -70,6 +70,9 @@ pub struct LeaseRow {
     pub cleanup_confirmed: Option<bool>,
     /// Once ended: why.
     pub end_cause: Option<EndCause>,
+    /// Once ended: when, unix milliseconds. Absent on leases that ended
+    /// before the column existed.
+    pub ended_at: Option<i64>,
     /// `CleanupEnding` was handled for the current cleanup deadline.
     pub cleanup_ending_sent: bool,
     /// Past its end with nobody waiting, and still held (agents only).
@@ -102,7 +105,7 @@ const LEASE_COLUMNS: &str = "row_id, lease_id, unit_row, resource_row, state, ho
      claim_deadline, cleanup_deadline, override_reason, dirty_info, request_id, warning_sent, \
      cleanup_cause, extension_used, yield_request, yield_asked_at, yield_deadline, \
      paused_remaining_ms, borrower_lease, paused_for_lease, borrow_due_at, overran_sent, \
-     cleanup_confirmed, end_cause, cleanup_ending_sent, overdue";
+     cleanup_confirmed, end_cause, cleanup_ending_sent, overdue, ended_at";
 
 fn lease_from_row(r: &Row<'_>) -> rusqlite::Result<Result<LeaseRow, StoreError>> {
     let row: i64 = r.get(0)?;
@@ -138,6 +141,7 @@ fn lease_from_row(r: &Row<'_>) -> rusqlite::Result<Result<LeaseRow, StoreError>>
     let end_cause: Option<String> = r.get(30)?;
     let cleanup_ending_sent: bool = r.get(31)?;
     let overdue: bool = r.get(32)?;
+    let ended_at: Option<i64> = r.get(33)?;
     Ok((|| {
         Ok(LeaseRow {
             row,
@@ -185,6 +189,7 @@ fn lease_from_row(r: &Row<'_>) -> rusqlite::Result<Result<LeaseRow, StoreError>>
                 .transpose()?,
             cleanup_ending_sent,
             overdue,
+            ended_at,
         })
     })())
 }
@@ -455,19 +460,43 @@ pub fn set_held(tx: &Tx, row: i64, ends_at: i64) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// End a lease with `cause`, recording whether cleanup was `confirmed`. A
-/// pending yield ask ends with it.
+/// End a lease at `now` with `cause`, recording whether cleanup was
+/// `confirmed`. A pending yield ask ends with it.
 ///
 /// # Errors
 /// [`StoreError`] on SQL failure.
-pub fn set_ended(tx: &Tx, row: i64, cause: EndCause, confirmed: bool) -> Result<(), StoreError> {
+pub fn set_ended(
+    tx: &Tx,
+    row: i64,
+    cause: EndCause,
+    confirmed: bool,
+    now: i64,
+) -> Result<(), StoreError> {
     tx.conn().execute(
         "UPDATE leases SET state = 'ended', end_cause = ?2, claim_deadline = NULL, \
-         cleanup_confirmed = ?3, yield_request = NULL, yield_deadline = NULL \
+         cleanup_confirmed = ?3, yield_request = NULL, yield_deadline = NULL, ended_at = ?4 \
          WHERE row_id = ?1",
-        rusqlite::params![row, enum_text(&cause)?, confirmed],
+        rusqlite::params![row, enum_text(&cause)?, confirmed, now],
     )?;
     Ok(())
+}
+
+/// The leases that used `unit_row` and are over, newest start first, at
+/// most `limit`. An offer nobody claimed (cause `unclaimed`) was never a
+/// use and is left out.
+///
+/// # Errors
+/// [`StoreError`] on SQL failure. A row that does not decode is logged and
+/// skipped.
+pub fn ended_leases_of(tx: &Tx, unit_row: i64, limit: u32) -> Result<Vec<LeaseRow>, StoreError> {
+    let mut stmt = tx.conn().prepare(&format!(
+        "SELECT {LEASE_COLUMNS} FROM leases WHERE unit_row = ?1 AND state = 'ended' \
+         AND end_cause != 'unclaimed' ORDER BY created_at DESC, row_id DESC LIMIT ?2"
+    ))?;
+    collect_leases(
+        tx,
+        stmt.query_map(rusqlite::params![unit_row, limit], lease_with_row)?,
+    )
 }
 
 /// Every lease that is not ended, by row.

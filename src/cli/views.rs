@@ -136,6 +136,33 @@ fn narrow_status(result: &mut Value, resource: &str, unit: Option<&str>) -> Resu
     Ok(())
 }
 
+/// What `history` shows per unit when `--limit` is not given.
+pub const HISTORY_LIMIT_DEFAULT: u32 = 10;
+/// The most `--limit` accepts.
+const HISTORY_LIMIT_MAX: u32 = 100;
+
+pub async fn history(ctx: &Ctx, target: &str, limit: u32) -> anyhow::Result<()> {
+    let (resource, unit) = split_target(target)?;
+    if !(1..=HISTORY_LIMIT_MAX).contains(&limit) {
+        return Err(UsageError(format!(
+            "--limit is a number from 1 to {HISTORY_LIMIT_MAX} (leases shown per unit); fix the \
+             command and run it again."
+        ))
+        .into());
+    }
+    let caller = ctx.caller(CallerKind::Interactive)?;
+    let mut args = json!({ "resource": resource, "limit": limit });
+    if let Some(unit) = unit {
+        args["unit"] = json!(unit);
+    }
+    let result = ctx
+        .client()
+        .await?
+        .call("unit_history", &caller, args)
+        .await?;
+    ctx.out.emit(&View::new(result, history_text))
+}
+
 pub async fn resources(ctx: &Ctx, tags: Vec<String>) -> anyhow::Result<()> {
     let caller = ctx.caller(CallerKind::Interactive)?;
     let client = ctx.client().await?;
@@ -894,6 +921,72 @@ pub fn resource_text(r: &Value) -> String {
         let _ = write!(t, "\n  usage (template):\n{}", render::indent(usage, 4));
     }
     t
+}
+
+/// A history holder label as a phrase.
+#[must_use]
+pub fn history_holder_words(label: &str) -> &str {
+    match label {
+        "you" => "you",
+        "project_agent" => "an agent of this project",
+        "other_agent" => "another agent",
+        "process" => "a process",
+        "user" => "the user",
+        other => other,
+    }
+}
+
+/// `clerk history`: per unit its note, then one line per lease: when it
+/// began and ended, why, who, whether it left the unit dirty, and its
+/// purpose.
+fn history_text(v: &Value) -> String {
+    let now = SystemClock.now_ms();
+    let width = render::width();
+    let mut blocks = Vec::new();
+    for entry in v.as_array().into_iter().flatten() {
+        let mut lines = vec![text(&entry["unit"])];
+        if let Some(note) = render::note_line(&entry["unit_note"], now) {
+            lines.push(format!("  {note}"));
+        }
+        let leases = entry["leases"].as_array().cloned().unwrap_or_default();
+        if leases.is_empty() {
+            lines.push("  No leases yet.".to_owned());
+        }
+        for l in &leases {
+            let began = l["started_at"].as_i64().map_or_else(String::new, |at| {
+                format!("{} ({})", render::date_time(at), render::when(at, now))
+            });
+            let mut t = format!("{ITEM}{began}");
+            if l["live"] == true {
+                let _ = write!(t, "{SEP}held now");
+            } else {
+                if let Some(at) = l["ended_at"].as_i64() {
+                    let _ = write!(t, "{SEP}ended {}", render::when(at, now));
+                }
+                if let Some(cause) = some_text(&l["end_cause"]) {
+                    let _ = write!(t, "{SEP}{}", cause.replace('_', " "));
+                }
+                if l["dirty"] == true {
+                    let _ = write!(t, "{SEP}left dirty");
+                }
+            }
+            let _ = write!(
+                t,
+                "{SEP}{}",
+                history_holder_words(some_text(&l["holder"]).unwrap_or_default())
+            );
+            if let Some(p) = some_text(&l["purpose"]) {
+                let _ = write!(
+                    t,
+                    "\n{}",
+                    render::wrap(&render::quoted(&render::one_line(p)), 4, width)
+                );
+            }
+            lines.push(format!("  {t}"));
+        }
+        blocks.push(lines.join("\n"));
+    }
+    blocks.join("\n\n")
 }
 
 /// `clerk leases`: one block per lease; a lease that also blocks linked

@@ -541,6 +541,58 @@ pub struct ResourceStatus {
     pub queue: Vec<QueueEntry>,
 }
 
+/// Who held a lease, as the caller may be told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryHolder {
+    /// The calling agent session (or, for a user, a lease its CLI held).
+    You,
+    /// Another agent session of the caller's project.
+    ProjectAgent,
+    /// An agent session of another project, or of none.
+    OtherAgent,
+    /// A CLI process (`clerk run`).
+    Process,
+    /// The user.
+    User,
+}
+
+/// One past or live lease of a unit, for [`Scheduler::unit_history`].
+/// Carries no session id and no project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HistoryLease {
+    /// Unix milliseconds the lease began.
+    pub started_at: i64,
+    /// Unix milliseconds it ended; absent while it is live or when the
+    /// record predates end times.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<i64>,
+    /// Why it ended; absent while live.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_cause: Option<EndCause>,
+    /// It ended without confirmed cleanup, leaving the unit dirty.
+    pub dirty: bool,
+    /// True while the lease is still held.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub live: bool,
+    pub holder: HistoryHolder,
+    /// What the holder said it was for, when the caller may see purposes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
+}
+
+/// The history of one unit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UnitHistory {
+    pub unit: UnitId,
+    /// The unit's current note, once for the unit: it is the state the last
+    /// holder left, not a record of each lease.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unit_note: Option<UnitNote>,
+    /// The live lease first, then ended ones, newest first.
+    pub leases: Vec<HistoryLease>,
+}
+
 /// One unit in a status report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct UnitStatus {
@@ -812,6 +864,35 @@ fn blocked_by(
         }));
     }
     Ok(None)
+}
+
+/// A lease as [`Scheduler::unit_history`] tells it to `who`. A user's own
+/// CLI processes and user holders are "you"; an agent session is "you" only
+/// for the same session.
+fn history_lease(who: &Caller, lease: &LeaseRow, purposes_visible: bool) -> HistoryLease {
+    let agent_caller = matches!(who.holder, HolderRef::AgentSession { .. });
+    let holder = match &lease.holder {
+        _ if lease.holder == who.holder => HistoryHolder::You,
+        HolderRef::AgentSession { .. } if who.project.is_some() && lease.project == who.project => {
+            HistoryHolder::ProjectAgent
+        }
+        HolderRef::AgentSession { .. } => HistoryHolder::OtherAgent,
+        HolderRef::CliProcess { .. } | HolderRef::User { .. } if !agent_caller => {
+            HistoryHolder::You
+        }
+        HolderRef::CliProcess { .. } => HistoryHolder::Process,
+        HolderRef::User { .. } => HistoryHolder::User,
+    };
+    let live = lease.state != LeaseState::Ended;
+    HistoryLease {
+        started_at: lease.created_at,
+        ended_at: lease.ended_at,
+        end_cause: lease.end_cause,
+        dirty: lease.cleanup_confirmed == Some(false),
+        live,
+        holder,
+        purpose: (purposes_visible && !lease.purpose.is_empty()).then(|| lease.purpose.clone()),
+    }
 }
 
 /// The actor recorded for actions the scheduler takes on its own.
@@ -1767,6 +1848,55 @@ impl Scheduler {
             &json!({ "request": id }),
         )?;
         Ok(())
+    }
+
+    /// Who used a unit before: for each unit of `resource` (only `unit`,
+    /// when given), its live lease first and then its ended leases, newest
+    /// first, `limit` in all. A purpose is shown where the caller may see
+    /// the purposes of leases on the resource, the rule `blocked_by` uses.
+    ///
+    /// # Errors
+    /// [`SchedulerError::NotFound`] for a resource or unit the caller
+    /// cannot see; [`SchedulerError::Store`] on storage failure.
+    pub fn unit_history(
+        &self,
+        tx: &Tx,
+        who: &Caller,
+        resource: &ResourceId,
+        unit: Option<&UnitId>,
+        limit: u32,
+    ) -> Result<Vec<UnitHistory>, SchedulerError> {
+        let row = inventory_sql::find_visible(tx, who.project.as_ref(), resource)?
+            .ok_or(SchedulerError::NotFound)?;
+        let resource = inventory_sql::load_resource(tx, row)?;
+        let purposes_visible = can_see(who.project.as_ref(), &resource.scope);
+        let mut out = Vec::new();
+        for u in resource
+            .units
+            .iter()
+            .filter(|u| unit.is_none_or(|wanted| *wanted == u.id))
+        {
+            let mut rows: Vec<LeaseRow> = leases::live_leases_on(tx, &[u.row])?
+                .into_iter()
+                .filter(|l| l.state != LeaseState::Offered)
+                .rev()
+                .collect();
+            let room = limit.saturating_sub(u32::try_from(rows.len()).unwrap_or(u32::MAX));
+            rows.extend(leases::ended_leases_of(tx, u.row, room)?);
+            rows.truncate(limit as usize);
+            out.push(UnitHistory {
+                unit: u.id.clone(),
+                unit_note: u.note.clone(),
+                leases: rows
+                    .iter()
+                    .map(|l| history_lease(who, l, purposes_visible))
+                    .collect(),
+            });
+        }
+        if out.is_empty() {
+            return Err(SchedulerError::NotFound);
+        }
+        Ok(out)
     }
 
     /// Units, holders and queues of the resources in `view`. A holder whose

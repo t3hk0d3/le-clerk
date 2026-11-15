@@ -110,6 +110,7 @@ pub fn migrations() -> Migrations<'static> {
         M::up(include_str!("migrations/0018_vocabulary.sql")),
         M::up(include_str!("migrations/0019_retention.sql")),
         M::up(include_str!("migrations/0020_unit_note.sql")),
+        M::up(include_str!("migrations/0021_lease_ended_at.sql")),
     ])
 }
 

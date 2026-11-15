@@ -897,7 +897,7 @@ impl Scheduler {
         // An offer was never used and a paused holder has nothing on the
         // unit: neither has anything to clean.
         let unused = matches!(lease.state, LeaseState::Offered | LeaseState::Paused);
-        leases::set_ended(tx, lease.row, cause, confirmed || unused)?;
+        leases::set_ended(tx, lease.row, cause, confirmed || unused, now)?;
         if lease.state == LeaseState::Paused
             && let Some(borrower) = lease.borrower_lease
         {

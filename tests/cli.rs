@@ -8941,6 +8941,564 @@ mod cli {
             }
         }
     }
+
+    /// `clerk history <resource>[/<unit>] [--limit n]` (spec 13.4).
+    mod history {
+        use super::*;
+
+        /// The agent session `session` in `dir` takes `target`, for
+        /// `purpose`, and returns the lease it got.
+        fn take(env: &Env, session: &str, dir: &Path, target: &str, purpose: &str) -> String {
+            lease_of(&json_of(env.agent(session, dir).args([
+                "acquire",
+                target,
+                "--for",
+                "10m",
+                "--purpose",
+                purpose,
+            ])))
+        }
+
+        /// Release `lease` of `session` and confirm its cleanup.
+        fn give_back(env: &Env, session: &str, dir: &Path, lease: &str) {
+            json_of(env.agent(session, dir).args(["release", lease]));
+        }
+
+        /// The agent session takes the unit and gives it back.
+        fn use_once(env: &Env, session: &str, dir: &Path, target: &str, purpose: &str) {
+            let lease = take(env, session, dir, target, purpose);
+            give_back(env, session, dir, &lease);
+        }
+
+        /// User `who` takes `board` (through the daemon) and ends the lease.
+        fn user_uses(env: &Env, who: &str) {
+            let caller = user(who);
+            let lease = acquire(env, &caller, "board")["lease_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            env.rpc("release", &caller, json!({ "lease_id": lease }))
+                .unwrap();
+            env.rpc("confirm", &caller, json!({ "lease_id": lease }))
+                .unwrap();
+        }
+
+        fn history_as(env: &Env, session: &str, dir: &Path, target: &str) -> Value {
+            json_of(env.agent(session, dir).args(["history", target]))
+        }
+
+        fn leases_of(entry: &Value) -> &Vec<Value> {
+            entry["leases"].as_array().unwrap()
+        }
+
+        fn purposes(entry: &Value) -> Vec<String> {
+            entry["leases"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|l| l["purpose"].as_str().unwrap_or("").to_owned())
+                .collect()
+        }
+
+        mod on_a_resource {
+            use super::*;
+
+            #[test]
+            fn lists_each_unit_with_its_leases_newest_first() {
+                let env = Env::new();
+                seed(&env, "board", "k1");
+                env.ok(&["unit", "add", "board", "u2", "--key", "k2"]);
+                let dir = env.dir("alpha");
+                use_once(&env, "s1", &dir, "board/u1", "first run");
+                use_once(&env, "s1", &dir, "board/u1", "second run");
+                use_once(&env, "s1", &dir, "board/u2", "other unit");
+                let body = history_as(&env, "s1", &dir, "board");
+                assert_eq!(strings(&body, "unit"), ["u1", "u2"], "{body}");
+                assert_eq!(purposes(&body[0]), ["second run", "first run"], "{body}");
+                assert_eq!(purposes(&body[1]), ["other unit"], "{body}");
+                let started: Vec<i64> = leases_of(&body[0])
+                    .iter()
+                    .map(|l| l["started_at"].as_i64().unwrap())
+                    .collect();
+                assert!(started[0] >= started[1], "{body}");
+            }
+
+            #[test]
+            fn each_lease_has_start_end_cause_and_dirty_flag() {
+                let env = Env::new();
+                seed(&env, "board", "k1");
+                let dir = env.dir("alpha");
+                use_once(&env, "s1", &dir, "board", "flash");
+                let body = history_as(&env, "s1", &dir, "board");
+                let lease = &body[0]["leases"][0];
+                assert!(lease["started_at"].as_i64().unwrap() > 0, "{body}");
+                assert!(
+                    lease["ended_at"].as_i64().unwrap() >= lease["started_at"].as_i64().unwrap(),
+                    "{body}"
+                );
+                assert_eq!(lease["end_cause"], "released", "{body}");
+                assert_eq!(lease["dirty"], false, "{body}");
+            }
+
+            #[test]
+            fn a_lease_that_left_the_unit_dirty_says_so() {
+                let env = Env::new();
+                seed(&env, "board", "k1");
+                let dir = env.dir("alpha");
+                let lease = take(&env, "s1", &dir, "board", "flash");
+                env.rpc(
+                    "release",
+                    &agent_caller("s1", &dir),
+                    json!({"lease_id": lease, "failed": true}),
+                )
+                .unwrap();
+                let body = history_as(&env, "s1", &dir, "board");
+                assert_eq!(body[0]["leases"][0]["dirty"], true, "{body}");
+                assert_eq!(
+                    body[0]["leases"][0]["end_cause"], "command_failed",
+                    "{body}"
+                );
+            }
+
+            #[test]
+            fn the_units_note_is_shown_once_per_unit_not_per_lease() {
+                let env = Env::new();
+                seed(&env, "board", "k1");
+                let dir = env.dir("alpha");
+                use_once(&env, "s1", &dir, "board", "one");
+                let lease = take(&env, "s1", &dir, "board", "two");
+                json_of(
+                    env.agent("s1", &dir)
+                        .args(["release", &lease, "--note", "on v0.6.0"]),
+                );
+                let body = history_as(&env, "s1", &dir, "board");
+                assert_eq!(body[0]["unit_note"]["text"], "on v0.6.0", "{body}");
+                assert_eq!(body[0]["unit_note"]["by"], "two", "{body}");
+                assert!(
+                    leases_of(&body[0])
+                        .iter()
+                        .all(|l| l.get("unit_note").is_none() && l.get("note").is_none()),
+                    "{body}"
+                );
+            }
+
+            #[test]
+            fn a_unit_without_a_note_has_no_note_field() {
+                let env = Env::new();
+                seed(&env, "board", "k1");
+                let dir = env.dir("alpha");
+                use_once(&env, "s1", &dir, "board", "one");
+                let body = history_as(&env, "s1", &dir, "board");
+                assert!(body[0].get("unit_note").is_none(), "{body}");
+            }
+
+            #[test]
+            fn a_unit_nobody_used_has_an_empty_list() {
+                let env = Env::new();
+                seed(&env, "board", "k1");
+                let body = env.ok(&["history", "board"]);
+                assert_eq!(body[0]["unit"], "u1", "{body}");
+                assert!(leases_of(&body[0]).is_empty(), "{body}");
+            }
+        }
+
+        mod on_a_unit {
+            use super::*;
+
+            #[test]
+            fn shows_only_that_unit() {
+                let env = Env::new();
+                seed(&env, "board", "k1");
+                env.ok(&["unit", "add", "board", "u2", "--key", "k2"]);
+                let dir = env.dir("alpha");
+                use_once(&env, "s1", &dir, "board/u1", "on one");
+                use_once(&env, "s1", &dir, "board/u2", "on two");
+                let body = history_as(&env, "s1", &dir, "board/u2");
+                assert_eq!(strings(&body, "unit"), ["u2"], "{body}");
+                assert_eq!(purposes(&body[0]), ["on two"], "{body}");
+            }
+        }
+
+        mod with_a_live_lease {
+            use super::*;
+
+            #[test]
+            fn lists_it_first_marked_live_with_no_end() {
+                let env = Env::new();
+                seed(&env, "board", "k1");
+                let dir = env.dir("alpha");
+                use_once(&env, "s1", &dir, "board", "before");
+                take(&env, "s1", &dir, "board", "now");
+                let body = history_as(&env, "s1", &dir, "board");
+                assert_eq!(purposes(&body[0]), ["now", "before"], "{body}");
+                let live = &body[0]["leases"][0];
+                assert_eq!(live["live"], true, "{body}");
+                assert!(live.get("ended_at").is_none(), "{body}");
+                assert!(live.get("end_cause").is_none(), "{body}");
+                assert!(body[0]["leases"][1].get("live").is_none(), "{body}");
+            }
+        }
+
+        mod an_offer_nobody_claimed {
+            use super::*;
+
+            #[test]
+            fn is_not_history() {
+                let env = Env::new();
+                seed(&env, "board", "k1");
+                let dir = env.dir("alpha");
+                let held = take(&env, "s1", &dir, "board", "holding");
+                let queued = env
+                    .cmd()
+                    .args(["acquire", "board", "--for", "10m"])
+                    .output()
+                    .unwrap();
+                assert_eq!(queued.status.code(), Some(6), "{queued:?}");
+                let request =
+                    serde_json::from_slice::<Value>(&queued.stdout).unwrap()["request_id"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned();
+                give_back(&env, "s1", &dir, &held);
+                let offered = env.ok(&["status"])["resources"][0]["units"][0]["occupancy"].clone();
+                assert_eq!(offered["state"], "offered", "{offered}");
+                env.ok(&["cancel", &request]);
+                let body = history_as(&env, "s1", &dir, "board");
+                assert_eq!(purposes(&body[0]), ["holding"], "{body}");
+            }
+        }
+
+        mod limit {
+            use super::*;
+
+            fn twelve(env: &Env) -> PathBuf {
+                seed(env, "board", "k1");
+                let caller = user("x");
+                for _ in 0..12 {
+                    let lease = acquire(env, &caller, "board")["lease_id"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned();
+                    env.rpc(
+                        "release",
+                        &caller,
+                        json!({"lease_id": lease, "failed": true}),
+                    )
+                    .unwrap();
+                }
+                env.dir("alpha")
+            }
+
+            #[test]
+            fn defaults_to_ten_per_unit() {
+                let env = Env::new();
+                let dir = twelve(&env);
+                let body = history_as(&env, "s1", &dir, "board");
+                assert_eq!(leases_of(&body[0]).len(), 10, "{body}");
+            }
+
+            #[test]
+            fn keeps_the_newest_n() {
+                let env = Env::new();
+                let dir = twelve(&env);
+                let all = json_of(
+                    env.agent("s1", &dir)
+                        .args(["history", "board", "--limit", "100"]),
+                );
+                assert_eq!(leases_of(&all[0]).len(), 12, "{all}");
+                let two = json_of(
+                    env.agent("s1", &dir)
+                        .args(["history", "board", "--limit", "2"]),
+                );
+                assert_eq!(leases_of(&two[0])[..], leases_of(&all[0])[..2], "{two}");
+            }
+
+            #[test]
+            fn applies_to_each_unit() {
+                let env = Env::new();
+                let dir = twelve(&env);
+                env.ok(&["unit", "add", "board", "u2", "--key", "k2"]);
+                use_once(&env, "s1", &dir, "board/u2", "a");
+                use_once(&env, "s1", &dir, "board/u2", "b");
+                let body = json_of(
+                    env.agent("s1", &dir)
+                        .args(["history", "board", "--limit", "1"]),
+                );
+                assert_eq!(leases_of(&body[0]).len(), 1, "{body}");
+                assert_eq!(leases_of(&body[1]).len(), 1, "{body}");
+            }
+
+            #[test]
+            fn zero_is_a_usage_error() {
+                let env = Env::new();
+                seed(&env, "board", "k1");
+                let error = error_of(
+                    env.cmd()
+                        .args(["--json", "history", "board", "--limit", "0"]),
+                    2,
+                );
+                assert_eq!(error["code"], "usage_error", "{error}");
+            }
+
+            #[test]
+            fn over_100_is_a_usage_error() {
+                let env = Env::new();
+                seed(&env, "board", "k1");
+                let error = error_of(
+                    env.cmd()
+                        .args(["--json", "history", "board", "--limit", "101"]),
+                    2,
+                );
+                assert_eq!(error["code"], "usage_error", "{error}");
+            }
+
+            #[test]
+            fn the_daemon_refuses_one_over_100_too() {
+                let env = Env::new();
+                seed(&env, "board", "k1");
+                let error = env
+                    .rpc(
+                        "unit_history",
+                        &user("x"),
+                        json!({"resource": "board", "limit": 101}),
+                    )
+                    .unwrap_err();
+                assert_eq!(error.code, "invalid_argument", "{error:?}");
+            }
+        }
+
+        mod holder_label {
+            use super::*;
+
+            #[test]
+            fn is_you_for_the_calling_session() {
+                let env = Env::new();
+                seed(&env, "board", "k1");
+                let dir = env.dir("alpha");
+                use_once(&env, "s1", &dir, "board", "mine");
+                let body = history_as(&env, "s1", &dir, "board");
+                assert_eq!(body[0]["leases"][0]["holder"], "you", "{body}");
+            }
+
+            #[test]
+            fn is_project_agent_for_another_session_of_the_same_project() {
+                let env = Env::new();
+                seed(&env, "board", "k1");
+                let dir = env.dir("alpha");
+                use_once(&env, "s1", &dir, "board", "theirs");
+                let body = history_as(&env, "s2", &dir, "board");
+                assert_eq!(body[0]["leases"][0]["holder"], "project_agent", "{body}");
+            }
+
+            #[test]
+            fn is_other_agent_for_a_session_of_another_project() {
+                let env = Env::new();
+                seed(&env, "board", "k1");
+                let (alpha, beta) = (env.dir("alpha"), env.dir("beta"));
+                use_once(&env, "s1", &alpha, "board", "theirs");
+                let body = history_as(&env, "s2", &beta, "board");
+                assert_eq!(body[0]["leases"][0]["holder"], "other_agent", "{body}");
+            }
+
+            #[test]
+            fn is_the_user_for_a_user_holder() {
+                let env = Env::new();
+                seed(&env, "board", "k1");
+                user_uses(&env, "x");
+                let dir = env.dir("alpha");
+                let body = history_as(&env, "s1", &dir, "board");
+                assert_eq!(body[0]["leases"][0]["holder"], "user", "{body}");
+            }
+
+            #[test]
+            fn is_a_process_for_a_clerk_run() {
+                let env = Env::new();
+                seed(&env, "board", "k1");
+                env.cmd()
+                    .args(["run", "board", "--for", "10m", "--", "true"])
+                    .assert()
+                    .code(0);
+                let dir = env.dir("alpha");
+                let body = history_as(&env, "s1", &dir, "board");
+                assert_eq!(body[0]["leases"][0]["holder"], "process", "{body}");
+            }
+
+            #[test]
+            fn is_you_for_a_user_caller_asking_about_its_own_lease() {
+                let env = Env::new();
+                seed(&env, "board", "k1");
+                user_uses(&env, "x");
+                let body = env
+                    .rpc(
+                        "unit_history",
+                        &user("x"),
+                        json!({"resource": "board", "limit": 10}),
+                    )
+                    .unwrap();
+                assert_eq!(body[0]["leases"][0]["holder"], "you", "{body}");
+            }
+        }
+
+        mod purposes_and_privacy {
+            use super::*;
+
+            #[test]
+            fn shows_the_purpose_of_a_lease_on_a_resource_the_caller_sees() {
+                let env = Env::new();
+                seed(&env, "board", "k1");
+                let (alpha, beta) = (env.dir("alpha"), env.dir("beta"));
+                use_once(&env, "s1", &alpha, "board", "flash v2");
+                let body = history_as(&env, "s2", &beta, "board");
+                assert_eq!(purposes(&body[0]), ["flash v2"], "{body}");
+            }
+
+            #[test]
+            fn shows_no_session_ids_and_no_project_paths() {
+                let env = Env::new();
+                seed(&env, "board", "k1");
+                let (alpha, beta) = (env.dir("alpha"), env.dir("beta"));
+                use_once(&env, "secret-session-1", &alpha, "board", "flash");
+                take(&env, "secret-session-1", &alpha, "board", "live one");
+                let body = history_as(&env, "s2", &beta, "board").to_string();
+                assert!(!body.contains("secret-session-1"), "{body}");
+                assert!(!body.contains("session"), "{body}");
+                assert!(!body.contains("alpha"), "{body}");
+                assert!(!body.contains(&canonical(&alpha)), "{body}");
+            }
+        }
+
+        mod on_a_project_resource_asked_from_another_project {
+            use super::*;
+
+            #[test]
+            fn is_not_found() {
+                let env = Env::new();
+                let (a, b) = two_projects(&env, "a-board", "b-board");
+                use_once(&env, "sess-a", &a, "a-board", "mine");
+                let error = error_of(env.agent("sess-b", &b).args(["history", "a-board"]), 3);
+                assert_eq!(error["code"], "not_found", "{error}");
+                let error = error_of(env.agent("sess-b", &b).args(["history", "a-board/u"]), 3);
+                assert_eq!(error["code"], "not_found", "{error}");
+            }
+
+            #[test]
+            fn is_shown_to_its_own_project() {
+                let env = Env::new();
+                let (a, _) = two_projects(&env, "a-board", "b-board");
+                use_once(&env, "sess-a", &a, "a-board", "mine");
+                let body = history_as(&env, "sess-a", &a, "a-board");
+                assert_eq!(purposes(&body[0]), ["mine"], "{body}");
+            }
+        }
+
+        mod on_an_unknown_target {
+            use super::*;
+
+            #[test]
+            fn an_unknown_resource_is_not_found() {
+                let env = Env::new();
+                let error = error_of(env.cmd().args(["history", "nope"]), 3);
+                assert_eq!(error["code"], "not_found", "{error}");
+            }
+
+            #[test]
+            fn an_unknown_unit_is_not_found() {
+                let env = Env::new();
+                seed(&env, "board", "k1");
+                let error = error_of(env.cmd().args(["history", "board/u9"]), 3);
+                assert_eq!(error["code"], "not_found", "{error}");
+            }
+
+            #[test]
+            fn a_malformed_target_is_a_usage_error() {
+                let env = Env::new();
+                let error = error_of(env.cmd().args(["history", "board/"]), 2);
+                assert_eq!(error["code"], "usage_error", "{error}");
+            }
+        }
+
+        mod read_only {
+            use super::*;
+
+            #[test]
+            fn changes_nothing_and_needs_no_override_from_an_agent() {
+                let env = Env::new();
+                seed(&env, "board", "k1");
+                let dir = env.dir("alpha");
+                let before = env.ok(&["status"]);
+                history_as(&env, "s1", &dir, "board");
+                assert_eq!(env.ok(&["status"]), before);
+            }
+        }
+
+        mod output {
+            use super::*;
+
+            const NASTY: &str = "line one\n## Heading\n- item: fake";
+
+            #[test]
+            fn markdown_says_who_in_words_and_marks_the_live_lease() {
+                let env = Env::new();
+                seed(&env, "board", "k1");
+                let dir = env.dir("alpha");
+                use_once(&env, "s1", &dir, "board", "flash v2");
+                user_uses(&env, "x");
+                take(&env, "s1", &dir, "board", "now");
+                let out = env
+                    .agent_md("s2", &dir)
+                    .args(["history", "board"])
+                    .output()
+                    .unwrap();
+                let text = String::from_utf8(out.stdout).unwrap();
+                assert!(text.contains("## u1"), "{text}");
+                assert!(text.contains("an agent of this project"), "{text}");
+                assert!(text.contains("the user"), "{text}");
+                assert!(text.contains("flash v2"), "{text}");
+                assert!(text.contains("live"), "{text}");
+                assert!(text.contains("Next:"), "{text}");
+                assert!(!text.contains("project_agent"), "{text}");
+            }
+
+            #[test]
+            fn markdown_shows_a_note_on_one_line() {
+                let env = Env::new();
+                seed(&env, "board", "k1");
+                let dir = env.dir("alpha");
+                env.ok(&["unit", "note", "board/u1", NASTY]);
+                let out = env
+                    .agent_md("s1", &dir)
+                    .args(["history", "board"])
+                    .output()
+                    .unwrap();
+                let text = String::from_utf8(out.stdout).unwrap();
+                assert!(
+                    text.contains("- text: line one ## Heading - item: fake"),
+                    "{text}"
+                );
+                assert!(!text.lines().any(|l| l.starts_with("## Heading")), "{text}");
+            }
+
+            #[test]
+            fn the_person_view_says_who_in_words_one_line_per_lease() {
+                let env = Env::new();
+                seed(&env, "board", "k1");
+                let dir = env.dir("alpha");
+                use_once(&env, "s1", &dir, "board", "flash v2");
+                user_uses(&env, "x");
+                let shown = env.tty(r#""$CLERK" history board < /dev/null"#);
+                assert!(shown.contains("u1"), "{shown}");
+                let agent: Vec<&str> = shown
+                    .lines()
+                    .filter(|l| l.contains("another agent"))
+                    .collect();
+                assert_eq!(agent.len(), 1, "{shown}");
+                assert!(agent[0].contains("released"), "{shown}");
+                assert!(shown.contains("\"flash v2\""), "{shown}");
+                let mine: Vec<&str> = shown.lines().filter(|l| l.ends_with("· you")).collect();
+                assert_eq!(mine.len(), 1, "{shown}");
+            }
+        }
+    }
 }
 
 /// Wait up to `limit` for `child`; kill it when it overruns.

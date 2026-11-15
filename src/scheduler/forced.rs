@@ -178,7 +178,7 @@ impl Scheduler {
     /// # Errors
     /// [`SchedulerError::Store`] on storage failure.
     pub fn end_orphan_lease(&self, tx: &Tx, lease: &LeaseRow) -> Result<(), SchedulerError> {
-        leases::set_ended(tx, lease.row, EndCause::AdminForced, false)?;
+        leases::set_ended(tx, lease.row, EndCause::AdminForced, false, self.now())?;
         if let Some(borrower) = lease.borrower_lease {
             leases::clear_paused_for(tx, borrower)?;
         }

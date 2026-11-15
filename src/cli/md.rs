@@ -272,6 +272,7 @@ fn title(item: &Value) -> Option<String> {
     s("id")
         .or_else(|| s("lease_id"))
         .or_else(|| s("request_id"))
+        .or_else(|| s("unit").filter(|_| item.get("leases").is_some()))
         .map(str::to_owned)
         .or_else(|| {
             s("resource").map(|r| match s("unit") {
@@ -379,6 +380,8 @@ fn field(key: &str, v: &Value, now_ms: i64, indent: usize) -> String {
 fn scalar(key: &str, v: &Value, now_ms: i64) -> String {
     match v {
         Value::String(s) if key == "state" && s == "cleaning" => "in cleanup".to_owned(),
+        // A history lease's holder, in words.
+        Value::String(s) if key == "holder" => super::views::history_holder_words(s).to_owned(),
         Value::String(s) => s.clone(),
         Value::Number(n) if is_time(key) => n.as_i64().map_or_else(
             || n.to_string(),
