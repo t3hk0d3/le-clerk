@@ -19,7 +19,7 @@ use std::time::Duration;
 use tokio::runtime::Handle;
 use tokio::sync::Semaphore;
 
-use crate::health::{self, HealthContext, HealthResult};
+use crate::health::{self, Checked, HealthContext, HealthResult};
 use crate::model::{HealthSpec, ResourceId, UnitId, UnitSettings};
 use crate::scheduler::HealthProbe;
 
@@ -220,7 +220,7 @@ impl CheckBook {
     }
 }
 
-type Done = dyn Fn(CheckTicket, HealthResult) + Send + Sync;
+type Done = dyn Fn(CheckTicket, Checked) + Send + Sync;
 
 /// Runs checks on blocking threads, at most [`CHECK_CONCURRENCY`] at once.
 pub struct CheckPool {
@@ -240,7 +240,7 @@ impl CheckPool {
     pub fn new(
         probe: Arc<dyn HealthProbe>,
         timeout: Duration,
-        done: impl Fn(CheckTicket, HealthResult) + Send + Sync + 'static,
+        done: impl Fn(CheckTicket, Checked) + Send + Sync + 'static,
     ) -> io::Result<Self> {
         Ok(Self {
             runtime: health::runtime()?,
@@ -265,7 +265,7 @@ impl CheckPool {
             let ticket = job.ticket;
             let Ok(permit) = permits.acquire_owned().await else {
                 // The semaphore is never closed.
-                return done(ticket, HealthResult::Unhealthy("not checked".to_owned()));
+                return done(ticket, failed("not checked"));
             };
             let work = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
@@ -277,12 +277,17 @@ impl CheckPool {
                     &job.context,
                 )
             });
-            let result = match tokio::time::timeout(limit, work).await {
-                Ok(Ok(result)) => result,
-                Ok(Err(_)) => HealthResult::Unhealthy("check failed unexpectedly".to_owned()),
-                Err(_) => HealthResult::Unhealthy("timed out".to_owned()),
+            let checked = match tokio::time::timeout(limit, work).await {
+                Ok(Ok(checked)) => checked,
+                Ok(Err(_)) => failed("check failed unexpectedly"),
+                Err(_) => failed("timed out"),
             };
-            done(ticket, result);
+            done(ticket, checked);
         });
     }
+}
+
+/// A check that failed for everyone, saying `why`.
+fn failed(why: &str) -> Checked {
+    Checked::same(HealthResult::Unhealthy(why.to_owned()))
 }

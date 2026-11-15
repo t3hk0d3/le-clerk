@@ -41,18 +41,18 @@ use thiserror::Error;
 use crate::clock::Clock;
 use crate::config::Config;
 use crate::error::ErrorCode;
-use crate::health::{self, HealthChecker, HealthContext, HealthResult, Opener};
+use crate::health::{self, Checked, HealthChecker, HealthContext, HealthResult, Opener};
 use crate::inventory::{Inventory, InventoryError, View};
 use crate::model::{
-    BuiltinCheck, Caller, Check, DirtyInfo, EndCause, HealthSpec, HolderRef, LeaseId, LeaseState,
-    Priority, ProjectKey, RenderResource, RenderUnit, RequestId, Resource, ResourceId,
+    BuiltinCheck, Caller, Check, DirtyInfo, EndCause, HealthSpec, HolderRef, Host, LeaseId,
+    LeaseState, Priority, ProjectKey, RenderResource, RenderUnit, RequestId, Resource, ResourceId,
     ResourceType, Scope, ServiceMode, TagSet, TextError, Unit, UnitId, UnitNote, UnitSettings,
     UsageTemplate,
 };
 use crate::store::inventory::{self as inventory_sql, ScopeFilter};
 use crate::store::leases::{self, LeaseRow, NewLease, NewRequest, RequestRow};
 use crate::store::notices::{self, Notice};
-use crate::store::{StoreError, Tx, audit};
+use crate::store::{StoreError, Tx, audit, sessions as host_store};
 
 use checks::{CheckBook, CheckJob, CheckState, CheckTicket, HEALTHY_TTL, context_for};
 use dispatch::{HealthCache, QueueSnapshot};
@@ -72,8 +72,9 @@ pub trait HealthProbe: Send + Sync {
         settings: &UnitSettings,
     ) -> HealthResult;
 
-    /// Run `spec` against the unit for a request from `ctx`. The default
-    /// ignores `ctx`, for probes whose answer does not depend on who asks.
+    /// Run `spec` against the unit for a request from `ctx`: the result
+    /// for the requester and the shared one. The default ignores `ctx`,
+    /// for probes whose answer does not depend on who asks.
     fn check_for(
         &self,
         spec: &HealthSpec,
@@ -81,14 +82,14 @@ pub trait HealthProbe: Send + Sync {
         unit: &UnitId,
         settings: &UnitSettings,
         _ctx: &HealthContext,
-    ) -> HealthResult {
-        self.check(spec, resource, unit, settings)
+    ) -> Checked {
+        Checked::same(self.check(spec, resource, unit, settings))
     }
 
-    /// The processes of the requester in `ctx` that hold the unit open,
-    /// when `spec` looks at openers. Empty (the default) for probes that
-    /// do not.
-    fn own_openers(
+    /// The processes holding the unit open, each marked `own` for the
+    /// requester in `ctx`, when `spec` looks at openers. Empty (the
+    /// default) for probes that do not.
+    fn openers(
         &self,
         _spec: &HealthSpec,
         _settings: &UnitSettings,
@@ -130,23 +131,19 @@ impl HealthProbe for HealthChecker {
         unit: &UnitId,
         settings: &UnitSettings,
         ctx: &HealthContext,
-    ) -> HealthResult {
+    ) -> Checked {
         self.check_unit_for(spec, resource, unit, settings, ctx)
     }
 
-    fn own_openers(
+    fn openers(
         &self,
         spec: &HealthSpec,
         settings: &UnitSettings,
         ctx: &HealthContext,
     ) -> Vec<Opener> {
         match settings {
-            UnitSettings::Device { path } if ctx.host.is_some() && health::reads_openers(spec) => {
-                health::openers(path, ctx)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|o| o.own)
-                    .collect()
+            UnitSettings::Device { path } if health::reads_openers(spec) => {
+                health::openers(path, ctx).unwrap_or_default()
             }
             _ => Vec::new(),
         }
@@ -382,6 +379,12 @@ pub struct UnhealthyUnit {
     pub message: String,
     /// When it was checked (unix ms).
     pub checked_at: Option<i64>,
+    /// For a `not-open` failure: the processes holding it open now, each
+    /// marked for the caller (its own, or another agent session's). The
+    /// message is shared and says nothing of whose they are. Absent when
+    /// there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub openers: Vec<Opener>,
 }
 
 /// A lease as seen by its holder.
@@ -855,6 +858,7 @@ fn blocked_by(
                     unit: unit.id.clone(),
                     message: why.trim_start_matches(':').trim().to_owned(),
                     checked_at: unit.last_health_at,
+                    openers: Vec::new(),
                 }),
                 None => free_healthy = true,
             }
@@ -1052,8 +1056,8 @@ impl Scheduler {
         self.check_book().take_jobs()
     }
 
-    /// A check came back: keep its result for its TTL, record it on the
-    /// unit and dispatch. An out-of-date ticket changes nothing. Then, and
+    /// A check came back: keep its result for the requester for its TTL,
+    /// record the shared result on the unit and dispatch. An out-of-date ticket changes nothing. Then, and
     /// only after that dispatch has offered what it can, the requests still
     /// queued may ask holders to yield: asks were held back during the check.
     ///
@@ -1063,10 +1067,10 @@ impl Scheduler {
         &self,
         tx: &Tx,
         ticket: CheckTicket,
-        result: HealthResult,
+        checked: Checked,
     ) -> Result<(), SchedulerError> {
         let now = self.now();
-        let healthy = result == HealthResult::Healthy;
+        let healthy = checked.result == HealthResult::Healthy;
         let settled = self.check_book().settle(ticket, healthy, |healthy| {
             let ttl = if healthy {
                 HEALTHY_TTL
@@ -1078,7 +1082,7 @@ impl Scheduler {
         if !settled {
             return Ok(());
         }
-        inventory_sql::record_health(tx, ticket.row, &health_text(result), now)?;
+        inventory_sql::record_health(tx, ticket.row, &health_text(checked.shared), now)?;
         self.dispatch(tx)?;
         let mut waiting = leases::queued_requests(tx)?;
         waiting.sort_by_key(dispatch::queue_key);
@@ -1120,11 +1124,12 @@ impl Scheduler {
                 return Ok(Verdict::Checking);
             }
         }
-        let result = self
+        let checked = self
             .health
             .check_for(&spec, &resource.id, &unit.id, &unit.settings, &key.1);
-        let ok = result == HealthResult::Healthy;
-        inventory_sql::record_health(tx, unit.row, &health_text(result), now)?;
+        let ok = checked.result == HealthResult::Healthy;
+        // The unit's record is shared: never one requester's verdict.
+        inventory_sql::record_health(tx, unit.row, &health_text(checked.shared), now)?;
         let mut book = self.check_book();
         if ok {
             book.forget_for(unit.row, ctx, &spec);
@@ -1364,7 +1369,10 @@ impl Scheduler {
             Vec::new()
         } else {
             self.health
-                .own_openers(&health_spec(resource, unit), &unit.settings, ctx)
+                .openers(&health_spec(resource, unit), &unit.settings, ctx)
+                .into_iter()
+                .filter(|o| o.own)
+                .collect()
         };
         let handed = self.hand_over(tx, resource, unit, ask, LeaseState::Held)?;
         audit::record(
@@ -1646,13 +1654,53 @@ impl Scheduler {
         .filter(|u| !u.retiring)
         .collect();
         let estimated_wait = self.estimate(tx, queue, row, &eligible)?;
-        let blocked_by = {
+        let mut blocked_by = {
             let book = self.check_book();
             blocked_by(tx, who, resource.row, pinned.map(|u| u.row), |row| {
                 book.checking(row)
             })?
         };
+        if let Some(BlockedBy::Unhealthy { units, .. }) = &mut blocked_by {
+            self.mark_openers(tx, who, resource, units)?;
+        }
         Ok((position, estimated_wait, blocked_by))
+    }
+
+    /// Name, for `who`, the processes holding open each unit that failed
+    /// `not-open`: its own ones, and those of another agent session (whose
+    /// host is running and is the opener or its ancestor).
+    fn mark_openers(
+        &self,
+        tx: &Tx,
+        who: &Caller,
+        resource: &Resource,
+        units: &mut [UnhealthyUnit],
+    ) -> Result<(), SchedulerError> {
+        let ctx = dispatch::health_context(tx, &who.holder)?;
+        let mine = match &who.holder {
+            HolderRef::AgentSession { session_id } => Some(session_id.as_str()),
+            _ => None,
+        };
+        let others: Vec<Host> = host_store::hosts(tx)?
+            .into_iter()
+            .filter(|(session, _)| Some(session.as_str()) != mine)
+            .map(|(_, host)| host)
+            .collect();
+        for blocked in units
+            .iter_mut()
+            .filter(|u| u.message.starts_with(health::OPEN_BY))
+        {
+            let Some(unit) = resource.units.iter().find(|u| u.id == blocked.unit) else {
+                continue;
+            };
+            let spec = health_spec(resource, unit);
+            blocked.openers = self.health.openers(&spec, &unit.settings, &ctx);
+            for opener in blocked.openers.iter_mut().filter(|o| !o.own) {
+                opener.another_session =
+                    others.iter().any(|h| health::descends_from(opener.pid, h));
+            }
+        }
+        Ok(())
     }
 
     /// The remaining time of live leases on the identity groups of the

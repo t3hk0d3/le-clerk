@@ -34,7 +34,7 @@ use crate::admin::AdminError;
 use crate::clock::Clock;
 use crate::config::Config;
 use crate::error::ErrorCode;
-use crate::health::HealthResult;
+use crate::health::Checked;
 use crate::inventory::{Inventory, InventoryError, PromotionError, Promotions};
 use crate::model::{HolderRef, Host, NoticeId};
 use crate::scheduler::checks::{CheckPool, CheckTicket};
@@ -329,10 +329,7 @@ enum Job {
     /// A Claude Code hook's RPC.
     Hook(Box<HookCommand>, Reply<HookAnswer>),
     /// A health check came back.
-    CheckDone {
-        unit: CheckTicket,
-        result: HealthResult,
-    },
+    CheckDone { unit: CheckTicket, result: Checked },
 }
 
 /// What one step of an agent session's notice wait came to

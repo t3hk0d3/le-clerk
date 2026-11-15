@@ -6229,6 +6229,81 @@ mod cli {
             }
         }
 
+        /// `sess-1` (hosted by this test process) has its own process and
+        /// one elsewhere holding `dev/u1` open; `sess-b`, run by another
+        /// process, queued for it first and asks again after `sess-1`'s
+        /// check.
+        mod on_a_unit_open_by_another_agents_process {
+            use super::*;
+
+            fn acquire_b(env: &Env, dir: &Path) -> Value {
+                let out = env
+                    .agent("sess-b", dir)
+                    .env(CLAUDE_PID, env.own_host("sess-b", dir).to_string())
+                    .args(["acquire", "dev/u1", "--for", "10m"])
+                    .output()
+                    .unwrap();
+                assert_eq!(out.status.code(), Some(6), "{out:?}");
+                serde_json::from_slice(&out.stdout).unwrap()
+            }
+
+            /// B's repeated answer, A's process and the other opener.
+            fn seen_by_b(env: &Env) -> (Value, OwnOpener, Orphan) {
+                let path = device(env);
+                let own = OwnOpener::open(&path);
+                let elsewhere = Orphan::open(&path);
+                let dir = env.dir("alpha");
+                acquire_b(env, &dir);
+                let out = env
+                    .agent("sess-1", &dir)
+                    .args(["acquire", "dev/u1", "--for", "10m"])
+                    .output()
+                    .unwrap();
+                assert_eq!(out.status.code(), Some(6), "{out:?}");
+                (acquire_b(env, &dir), own, elsewhere)
+            }
+
+            #[test]
+            fn blocked_by_does_not_mark_any_opener_as_this_sessions() {
+                let env = Env::new();
+                let (body, _own, _elsewhere) = seen_by_b(&env);
+                let message = body["blocked_by"]["units"][0]["message"].to_string();
+                assert!(!message.contains("started by this session"), "{body}");
+                let openers = body["blocked_by"]["units"][0]["openers"]
+                    .as_array()
+                    .unwrap();
+                assert_eq!(openers.len(), 2, "{body}");
+                assert!(openers.iter().all(|o| o["own"] == false), "{body}");
+            }
+
+            #[test]
+            fn blocked_by_names_the_other_agents_process() {
+                let env = Env::new();
+                let (body, own, elsewhere) = seen_by_b(&env);
+                let openers = body["blocked_by"]["units"][0]["openers"]
+                    .as_array()
+                    .unwrap();
+                let pid_of = |o: &Value| u32::try_from(o["pid"].as_u64().unwrap()).unwrap();
+                let a = openers.iter().find(|o| pid_of(o) == own.0.id()).unwrap();
+                assert_eq!(a["another_session"], true, "{body}");
+                let other = openers.iter().find(|o| pid_of(o) == elsewhere.0).unwrap();
+                assert!(other.get("another_session").is_none(), "{body}");
+            }
+
+            #[test]
+            fn next_does_not_offer_skip_checks_as_yours() {
+                let env = Env::new();
+                let (body, _own, _elsewhere) = seen_by_b(&env);
+                let next = body["next"].as_str().unwrap();
+                assert!(!next.contains("if it is yours"), "{next}");
+                assert!(
+                    !next.contains("run the same `clerk acquire` with `--skip-checks`"),
+                    "{next}"
+                );
+                assert!(next.contains("another agent's process"), "{next}");
+            }
+        }
+
         mod on_a_unit_open_by_a_process_elsewhere {
             use super::*;
 

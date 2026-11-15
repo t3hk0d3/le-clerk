@@ -149,6 +149,33 @@ pub struct Opener {
     pub command: String,
     /// It is the requesting agent's host or descends from it.
     pub own: bool,
+    /// It descends from another agent session's host; absent from the
+    /// answer otherwise. [`openers`] leaves it false: only the scheduler
+    /// knows the other sessions.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub another_session: bool,
+}
+
+/// A check's outcome for one requester, and for nobody in particular.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Checked {
+    /// The result for the requester: whether it may have the unit.
+    pub result: HealthResult,
+    /// The result whoever asks, which is what the unit's record keeps and
+    /// every requester reads: a process holding the device open fails it,
+    /// whosever it is.
+    pub shared: HealthResult,
+}
+
+impl Checked {
+    /// The same `result` for the requester and for everyone.
+    #[must_use]
+    pub fn same(result: HealthResult) -> Self {
+        Self {
+            shared: result.clone(),
+            result,
+        }
+    }
 }
 
 /// Whether running `spec` looks at who has a device open, so that its
@@ -189,6 +216,7 @@ impl HealthChecker {
     #[must_use]
     pub fn check(&self, spec: &HealthSpec, settings: &UnitSettings) -> HealthResult {
         self.run(spec, None, settings, &HealthContext::default())
+            .result
     }
 
     /// Like [`HealthChecker::check`], also exporting `CLERK_RESOURCE` and
@@ -205,11 +233,14 @@ impl HealthChecker {
         settings: &UnitSettings,
     ) -> HealthResult {
         self.check_unit_for(spec, resource, unit, settings, &HealthContext::default())
+            .result
     }
 
     /// Like [`HealthChecker::check_unit`], for a request from `ctx`: a
-    /// `not-open` check passes when every process holding the device open
-    /// is the requesting agent's own.
+    /// `not-open` check passes for the requester when every process
+    /// holding the device open is the requesting agent's own, and the
+    /// checks after it still run for it. The shared result is as for
+    /// nobody in particular.
     ///
     /// # Panics
     /// As [`HealthChecker::check`]: not callable from inside a tokio runtime.
@@ -221,40 +252,52 @@ impl HealthChecker {
         unit: &UnitId,
         settings: &UnitSettings,
         ctx: &HealthContext,
-    ) -> HealthResult {
+    ) -> Checked {
         self.run(spec, Some(Ids { resource, unit }), settings, ctx)
     }
 
+    /// Run the checks in order, stopping at the first that fails for the
+    /// requester. The shared result is the first failure for nobody in
+    /// particular, which can come before the requester's.
     fn run(
         &self,
         spec: &HealthSpec,
         ids: Option<Ids<'_>>,
         settings: &UnitSettings,
         ctx: &HealthContext,
-    ) -> HealthResult {
+    ) -> Checked {
+        let mut shared = None;
         for check in &spec.checks {
-            let result = match check {
-                Check::Builtin(b) => self.builtin(*b, settings, ctx),
-                Check::Custom { command } => self.custom(command, ids, settings),
+            let checked = match (check, settings) {
+                (Check::Builtin(BuiltinCheck::NotOpen), UnitSettings::Device { path }) => {
+                    not_open(path, ctx)
+                }
+                (Check::Builtin(b), _) => Checked::same(self.builtin(*b, settings)),
+                (Check::Custom { command }, _) => {
+                    Checked::same(self.custom(command, ids, settings))
+                }
             };
-            if result != HealthResult::Healthy {
-                return result;
+            if shared.is_none() && checked.shared != HealthResult::Healthy {
+                shared = Some(checked.shared);
+            }
+            if checked.result != HealthResult::Healthy {
+                return Checked {
+                    shared: shared.unwrap_or_else(|| checked.result.clone()),
+                    result: checked.result,
+                };
             }
         }
-        HealthResult::Healthy
+        Checked {
+            result: HealthResult::Healthy,
+            shared: shared.unwrap_or(HealthResult::Healthy),
+        }
     }
 
-    fn builtin(
-        &self,
-        check: BuiltinCheck,
-        settings: &UnitSettings,
-        ctx: &HealthContext,
-    ) -> HealthResult {
+    fn builtin(&self, check: BuiltinCheck, settings: &UnitSettings) -> HealthResult {
         match (check, settings) {
             (BuiltinCheck::None, _) => HealthResult::Healthy,
             (BuiltinCheck::Exists, UnitSettings::Device { path }) => exists(path),
             (BuiltinCheck::Accessible, UnitSettings::Device { path }) => accessible(path),
-            (BuiltinCheck::NotOpen, UnitSettings::Device { path }) => not_open(path, ctx),
             (BuiltinCheck::TcpConnect, UnitSettings::Service { host, port, .. }) => {
                 self.tcp_connect(host, *port)
             }
@@ -460,27 +503,27 @@ fn accessible(path: &Path) -> HealthResult {
     }
 }
 
-/// Fails when a process other than the requester's own holds `path` open,
-/// naming every opener (and which the requester's session started).
-fn not_open(path: &Path, ctx: &HealthContext) -> HealthResult {
+/// Fails while any process holds `path` open, naming every opener (pid and
+/// command) and nothing of whose it is: that text is shared. For the
+/// requester in `ctx` it passes when every opener is its own.
+fn not_open(path: &Path, ctx: &HealthContext) -> Checked {
     let Ok(openers) = openers(path, ctx) else {
-        return unhealthy("cannot scan /proc");
+        return Checked::same(unhealthy("cannot scan /proc"));
     };
-    if openers.iter().all(|o| o.own) {
-        return HealthResult::Healthy;
+    if openers.is_empty() {
+        return Checked::same(HealthResult::Healthy);
     }
     let named: Vec<String> = openers
         .iter()
-        .map(|o| {
-            let started = if o.own {
-                ", started by this session"
-            } else {
-                ""
-            };
-            format!("pid {} ({}{started})", o.pid, o.command)
-        })
+        .map(|o| format!("pid {} ({})", o.pid, o.command))
         .collect();
-    unhealthy(format!("{OPEN_BY}{}", named.join(", ")))
+    let shared = unhealthy(format!("{OPEN_BY}{}", named.join(", ")));
+    let result = if openers.iter().all(|o| o.own) {
+        HealthResult::Healthy
+    } else {
+        shared.clone()
+    };
+    Checked { result, shared }
 }
 
 /// The processes holding `path` open, found by scanning `/proc/*/fd/*`, in
@@ -527,11 +570,20 @@ pub fn openers(path: &Path, ctx: &HealthContext) -> io::Result<Vec<Opener>> {
                 pid,
                 command: comm.trim().to_owned(),
                 own: host.is_some_and(|h| descends(pid, h.pid, parent_of)),
+                another_session: false,
             });
         }
     }
     found.sort_by_key(|o| o.pid);
     Ok(found)
+}
+
+/// Whether process `pid` is `host` or descends from it, while `host`
+/// runs (same pid, start time and boot). An ancestry that cannot be read
+/// does not descend.
+#[must_use]
+pub fn descends_from(pid: u32, host: &Host) -> bool {
+    liveness::host_alive(host) && descends(pid, host.pid, parent_of)
 }
 
 /// Most parent links followed before a walk gives up: no real process tree

@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use leclerk::health::{self, HealthChecker, HealthContext, HealthResult, Opener};
+use leclerk::health::{self, Checked, HealthChecker, HealthContext, HealthResult, Opener};
 use leclerk::model::{
     BuiltinCheck, Check, HealthSpec, Host, ResourceId, ServiceMode, UnitId, UnitSettings,
 };
@@ -351,7 +351,7 @@ mod not_open {
         HealthContext { host: Some(host) }
     }
 
-    fn not_open_for(ctx: &HealthContext, path: &Path) -> HealthResult {
+    fn checked_for(ctx: &HealthContext, path: &Path) -> Checked {
         checker().check_unit_for(
             &spec(vec![builtin(BuiltinCheck::NotOpen)]),
             &ResourceId::parse("dev").unwrap(),
@@ -359,6 +359,11 @@ mod not_open {
             &device(path),
             ctx,
         )
+    }
+
+    /// The result for the requester in `ctx`.
+    fn not_open_for(ctx: &HealthContext, path: &Path) -> HealthResult {
+        checked_for(ctx, path).result
     }
 
     /// A child of this process holding `path` open; killed on drop.
@@ -448,6 +453,18 @@ mod not_open {
             );
         }
 
+        /// What is recorded on the unit, for everyone to read, stays the
+        /// verdict for nobody in particular.
+        #[test]
+        fn the_shared_result_still_names_them() {
+            let f = tempfile::NamedTempFile::new().unwrap();
+            let child = Child::open(f.path());
+            assert_eq!(
+                checked_for(&hosted_by(this_host()), f.path()).shared,
+                HealthResult::Unhealthy(format!("open by pid {} (sleep)", child.pid()))
+            );
+        }
+
         #[test]
         fn reports_each_opener_as_own_with_its_pid_and_command() {
             let f = tempfile::NamedTempFile::new().unwrap();
@@ -459,6 +476,7 @@ mod not_open {
                     pid: child.pid(),
                     command: "sleep".to_owned(),
                     own: true,
+                    another_session: false,
                 }]
             );
         }
@@ -486,6 +504,7 @@ mod not_open {
                     pid: orphan.0,
                     command: "sleep".to_owned(),
                     own: false,
+                    another_session: false,
                 }]
             );
         }
@@ -494,21 +513,28 @@ mod not_open {
     mod on_an_own_opener_beside_one_elsewhere {
         use super::*;
 
+        /// The text is recorded on the unit and read by every requester,
+        /// so it says nothing of whose an opener is.
         #[test]
-        fn fails_naming_both_and_which_this_session_started() {
+        fn fails_naming_both_in_pid_order_and_neither_as_own() {
             let f = tempfile::NamedTempFile::new().unwrap();
             let child = Child::open(f.path());
             let orphan = Orphan::open(f.path());
             let msg = unhealthy(not_open_for(&hosted_by(this_host()), f.path()));
-            assert!(msg.starts_with("open by pid "), "{msg}");
-            assert!(
-                msg.contains(&format!(
-                    "pid {} (sleep, started by this session)",
-                    child.pid()
-                )),
-                "{msg}"
+            let (low, high) = (child.pid().min(orphan.0), child.pid().max(orphan.0));
+            assert_eq!(
+                msg,
+                format!("open by pid {low} (sleep), pid {high} (sleep)")
             );
-            assert!(msg.contains(&format!("pid {} (sleep)", orphan.0)), "{msg}");
+        }
+
+        #[test]
+        fn the_shared_result_is_the_same() {
+            let f = tempfile::NamedTempFile::new().unwrap();
+            let _child = Child::open(f.path());
+            let _orphan = Orphan::open(f.path());
+            let checked = checked_for(&hosted_by(this_host()), f.path());
+            assert_eq!(checked.shared, checked.result);
         }
     }
 
@@ -859,8 +885,9 @@ mod scheduler_checks {
         ) -> (CheckPool, mpsc::Receiver<(CheckTicket, HealthResult)>) {
             let (tx, rx) = mpsc::channel();
             let tx = Mutex::new(tx);
-            let pool = CheckPool::new(probe, LIMIT, move |ticket, result| {
-                tx.lock().unwrap().send((ticket, result)).unwrap();
+            let pool = CheckPool::new(probe, LIMIT, move |ticket, checked: Checked| {
+                assert_eq!(checked.shared, checked.result);
+                tx.lock().unwrap().send((ticket, checked.result)).unwrap();
             })
             .unwrap();
             (pool, rx)

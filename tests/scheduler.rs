@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use leclerk::clock::ManualClock;
 use leclerk::config::Config;
-use leclerk::health::{HealthContext, HealthResult};
+use leclerk::health::{Checked, HealthContext, HealthResult};
 use leclerk::inventory::{Inventory, NewResource, NewUnit, ResourcePatch, UnitPatch, View};
 use leclerk::model::{
     Caller, DirtyInfo, DirtyReason, HealthSpec, HolderRef, Host, LeaseId, LeaseState, Priority,
@@ -129,13 +129,15 @@ impl HealthProbe for StubProbe {
         unit: &UnitId,
         settings: &UnitSettings,
         ctx: &HealthContext,
-    ) -> HealthResult {
+    ) -> Checked {
         self.contexts.lock().unwrap().push(ctx.clone());
-        let result = self.check(spec, resource, unit, settings);
-        if ctx.host.is_some() && *self.passes_for.lock().unwrap() == ctx.host {
-            return HealthResult::Healthy;
-        }
-        result
+        let shared = self.check(spec, resource, unit, settings);
+        let result = if ctx.host.is_some() && *self.passes_for.lock().unwrap() == ctx.host {
+            HealthResult::Healthy
+        } else {
+            shared.clone()
+        };
+        Checked { result, shared }
     }
 
     fn absent_path(&self, _settings: &UnitSettings) -> Option<PathBuf> {
@@ -2928,6 +2930,25 @@ mod health_context {
             let mut f = not_open_board();
             f.grant(&caller("a"), req(on("board"), MIN, Priority::Normal, "a"));
             assert_eq!(f.contexts(), vec![HealthContext::default()]);
+        }
+    }
+
+    mod on_a_unit_that_passes_for_an_agent_only {
+        use super::*;
+
+        /// The unit's recorded health, which everyone reads, stays the
+        /// verdict for nobody in particular.
+        #[test]
+        fn records_the_shared_result() {
+            let mut f = not_open_board();
+            f.hosted("s1", &host(4242));
+            f.probe.fail("u1");
+            *f.probe.passes_for.lock().unwrap() = Some(host(4242));
+            f.grant(&agent("s1"), req(on("board"), MIN, Priority::Normal, "a"));
+            assert_eq!(
+                f.unit("board", "u1").last_health.as_deref(),
+                Some("unhealthy: stub says no")
+            );
         }
     }
 

@@ -256,6 +256,18 @@ fn blocked_by_check(v: &Value, failed: impl Fn(&str) -> bool) -> bool {
             .is_some_and(|u| u.iter().any(|x| x["message"].as_str().is_some_and(&failed)))
 }
 
+/// Whether a process of another agent session holds a blocking unit open.
+fn open_by_another_session(v: &Value) -> bool {
+    v["blocked_by"]["kind"] == "unhealthy"
+        && v["blocked_by"]["units"].as_array().is_some_and(|u| {
+            u.iter().any(|x| {
+                x["openers"]
+                    .as_array()
+                    .is_some_and(|o| o.iter().any(|o| o["another_session"] == true))
+            })
+        })
+}
+
 /// For a request a failed health check blocks: how to get past it when the
 /// caller's own job is what the check sees (`--override` does not; a repeat
 /// with `--skip-checks` upgrades the request in place), or, for a device
@@ -264,6 +276,9 @@ fn unhealthy_hint(v: &Value) -> &'static str {
     if blocked_by_check(v, |m| m == PATH_MISSING) {
         " The device is absent (path missing), so waiting will not help: tell the user \
          (unplugged?) or fix the unit's --path with `clerk unit update`."
+    } else if open_by_another_session(v) {
+        " The unit is open by another agent's process (see blocked_by): it is not yours, so do \
+         not `--skip-checks` past it, and `--override` does not help. Wait: it is re-checked."
     } else if blocked_by_check(v, |m| m.starts_with(OPEN_BY)) {
         " The unit is open by another process (see blocked_by): if it is yours (a bench or \
          container you started), run the same `clerk acquire` with `--skip-checks`; \
