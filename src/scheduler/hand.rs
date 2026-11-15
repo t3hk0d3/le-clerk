@@ -16,8 +16,9 @@ use serde_json::json;
 
 use crate::model::{Caller, HolderRef, Host, LeaseId, LeaseState};
 use crate::scheduler::liveness;
-use crate::scheduler::{Lease, Scheduler, SchedulerError};
+use crate::scheduler::{Lease, Scheduler, SchedulerError, notify};
 use crate::store::leases::{self, LeaseRow};
+use crate::store::notices::NoticeKind;
 use crate::store::{Tx, audit, sessions as host_store};
 
 /// The process a lease was granted to, as a grant names it.
@@ -140,7 +141,9 @@ impl Scheduler {
     /// Give held lease `id` to running process `pid`: the holder becomes
     /// that process and `handed_by` the caller. An interruptible lease is
     /// turned non-interruptible (a pending yield ask is withdrawn), and the
-    /// answer says so. Audited as `lease_handed`.
+    /// answer says so. Audited as `lease_handed`. A caller that may not
+    /// manage the lease hands it by override, and its holder is told
+    /// (`Overridden`) to stop using the unit.
     ///
     /// # Errors
     /// [`SchedulerError::NotFound`]; [`SchedulerError::NotHolder`] when the
@@ -161,7 +164,8 @@ impl Scheduler {
             .override_reason
             .as_deref()
             .is_some_and(|r| !r.trim().is_empty());
-        if !Self::may_manage(who, &lease) && !overriding {
+        let displacing = !Self::may_manage(who, &lease);
+        if displacing && !overriding {
             return Err(SchedulerError::NotHolder);
         }
         if lease.state != LeaseState::Held {
@@ -177,6 +181,10 @@ impl Scheduler {
             // went to, so the withdrawal reaches it.
             leases::set_interruptible(tx, lease.row, false)?;
             self.interruptible_changed(tx, &lease, false)?;
+        }
+        if displacing {
+            // Told while it is still the holder, so the notice reaches it.
+            self.tell_displaced(tx, &lease, pid)?;
         }
         leases::set_handed(tx, lease.row, &holder, &who.holder)?;
         audit::record(
@@ -197,5 +205,24 @@ impl Scheduler {
             lease: Self::view(tx, id)?,
             interruptible_turned_off,
         })
+    }
+
+    /// Tell the holder of `lease`, handed to process `pid` by an override,
+    /// to stop using its unit: the lease goes on, but no longer for it.
+    fn tell_displaced(&self, tx: &Tx, lease: &LeaseRow, pid: u32) -> Result<(), SchedulerError> {
+        let command = liveness::command_name(pid).unwrap_or_default();
+        let notice = self.lease_notice(
+            tx,
+            lease,
+            NoticeKind::Overridden,
+            format!(
+                "Lease {} was handed to process pid {pid} ({command}) by override at the \
+                 user's request: stop using the unit now; it is no longer yours. Acquire again \
+                 if you still need one.",
+                lease.id
+            ),
+        )?;
+        notify(tx, notice, lease.project.as_ref(), None)?;
+        Ok(())
     }
 }

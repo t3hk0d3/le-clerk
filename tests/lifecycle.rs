@@ -2395,6 +2395,58 @@ mod process_held {
                 f.hand(&who, &lease, bench.pid()).unwrap();
                 assert_eq!(f.holder_of(&lease), bench.holder());
             }
+
+            /// `s1` overrides `s2`'s lease to a bench; the bench.
+            fn overridden(f: &mut Fixture) -> (LeaseId, Bench) {
+                let lease = held_by(f, &agent_in("s2", "/work/beta/.git"), false);
+                let bench = Bench::spawn();
+                let mut who = s1();
+                who.override_reason = Some("the user said to keep the soak going".into());
+                f.hand(&who, &lease, bench.pid()).unwrap();
+                (lease, bench)
+            }
+
+            #[test]
+            fn with_override_tells_the_old_holder_to_stop() {
+                let mut f = fixture();
+                let (lease, bench) = overridden(&mut f);
+                let told = f.notices_of(
+                    &agent_in("s2", "/work/beta/.git").holder,
+                    NoticeKind::Overridden,
+                );
+                assert_eq!(told.len(), 1);
+                assert_eq!(told[0].lease_id.as_ref(), Some(&lease));
+                let action = &told[0].action;
+                assert!(
+                    action.contains(&format!("process pid {}", bench.pid())),
+                    "{action}"
+                );
+                assert!(action.contains("stop using the unit"), "{action}");
+            }
+
+            #[test]
+            fn with_override_audits_the_reason() {
+                let mut f = fixture();
+                let (lease, _bench) = overridden(&mut f);
+                let entries = f.audit("lease_handed");
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].detail["lease"], lease.as_str());
+                assert_eq!(
+                    entries[0].detail["override_reason"],
+                    "the user said to keep the soak going"
+                );
+            }
+        }
+
+        mod on_a_lease_the_caller_may_manage {
+            use super::*;
+
+            #[test]
+            fn tells_nobody_it_was_overridden() {
+                let mut f = fixture();
+                let (_lease, _bench) = handed(&mut f);
+                assert_eq!(f.count(&s1().holder, NoticeKind::Overridden), 0);
+            }
         }
 
         mod on_a_lease_held_by_a_process_already {
