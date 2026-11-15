@@ -39,6 +39,7 @@ use clap::ValueEnum;
 use leclerk::client::{self, Client, PROBE_TIMEOUT};
 use leclerk::config::Paths;
 use leclerk::model::{Caller, HolderRef, Host};
+use leclerk::scheduler::liveness;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -376,6 +377,30 @@ fn released_line(lease: &Value) -> String {
     line
 }
 
+/// The brief's line for `lease`, one of the session's: a lease it handed
+/// to a bench is the bench's, to be released only once the bench is done.
+fn lease_line(lease: &Value) -> String {
+    let field = |k: &str| super::output::plain(&lease[k]);
+    let holder = &lease["holder"];
+    match holder["pid"].as_u64().and_then(|p| u32::try_from(p).ok()) {
+        Some(pid) if holder["kind"] == "cli_process" => format!(
+            "- Lease {} on {}/{} is held by your bench (pid {pid}, {}); release it only when \
+             the bench is done.\n",
+            field("lease_id"),
+            field("resource"),
+            field("unit"),
+            liveness::command_name(pid).unwrap_or_else(|| "?".to_owned()),
+        ),
+        _ => format!(
+            "- You hold lease {} on {}/{} ({}).\n",
+            field("lease_id"),
+            field("resource"),
+            field("unit"),
+            field("state"),
+        ),
+    }
+}
+
 /// The `SessionStart` brief for a session that holds `mine` (the
 /// `list_my_leases` answer), after its process's previous session
 /// `released` these leases. `None` when there is nothing
@@ -397,14 +422,7 @@ fn start_brief(mine: &Value, released: &[Value]) -> Option<String> {
         }
     }
     for l in leases {
-        let _ = writeln!(
-            text,
-            "- You hold lease {} on {}/{} ({}).",
-            super::output::plain(&l["lease_id"]),
-            super::output::plain(&l["resource"]),
-            super::output::plain(&l["unit"]),
-            super::output::plain(&l["state"]),
-        );
+        text.push_str(&lease_line(l));
     }
     for r in requests {
         let _ = writeln!(

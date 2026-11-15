@@ -486,6 +486,60 @@ mod cli {
                 }
             }
 
+            /// Final review: a lease handed to a bench is the bench's, not
+            /// the agent's to release.
+            mod on_resume_after_handing_a_lease_to_a_bench {
+                use super::*;
+
+                fn brief(env: &Env) -> (String, String, u32) {
+                    seed(env);
+                    let old = Host::spawn();
+                    let lease = holds(env, "s1", &old);
+                    let bench = Host::spawn();
+                    let (body, code) = agent(
+                        env,
+                        "s1",
+                        &old,
+                        &["hand", &lease, "--pid", &bench.pid().to_string()],
+                    );
+                    assert_eq!(code, Some(0), "{body}");
+                    let pid = bench.pid();
+                    let new = Host::spawn();
+                    let context = context_of(&start(env, "s1", "resume", &new));
+                    drop(bench);
+                    (context, lease, pid)
+                }
+
+                #[test]
+                fn the_brief_says_the_bench_holds_it() {
+                    let env = Env::new();
+                    let (context, lease, pid) = brief(&env);
+                    assert!(
+                        context.contains(&format!(
+                            "Lease {lease} on board/u1 is held by your bench (pid {pid}, sleep)"
+                        )),
+                        "{context}"
+                    );
+                }
+
+                #[test]
+                fn the_brief_says_to_release_it_only_when_the_bench_is_done() {
+                    let env = Env::new();
+                    let (context, _, _) = brief(&env);
+                    assert!(
+                        context.contains("release it only when the bench is done"),
+                        "{context}"
+                    );
+                }
+
+                #[test]
+                fn the_brief_does_not_say_the_agent_holds_it() {
+                    let env = Env::new();
+                    let (context, _, _) = brief(&env);
+                    assert!(!context.contains("You hold lease"), "{context}");
+                }
+            }
+
             mod on_resume_while_queued {
                 use super::*;
 
