@@ -260,6 +260,10 @@ pub struct LeaseView {
     /// `claim`; absent when there are none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub cancelled_requests: Vec<RequestId>,
+    /// What a `claim`'s holder should know (a device path with nothing at
+    /// it); absent when nothing.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// The caller's live leases and queued requests (`list_my_leases`).
@@ -311,6 +315,7 @@ impl From<Lease> for LeaseView {
             overdue: l.overdue,
             already: l.already,
             cancelled_requests: l.cancelled_requests,
+            warnings: l.warnings,
         }
     }
 }

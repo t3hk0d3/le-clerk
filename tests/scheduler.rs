@@ -2798,6 +2798,43 @@ mod acquire_skip_checks_on_an_absent_device {
         );
     }
 
+    /// `a` queued with `--skip-checks` behind `x` and was offered
+    /// `board/u1`, whose device is missing; the claim's answer.
+    fn claimed(absent: bool) -> leclerk::scheduler::Lease {
+        let mut f = fixture();
+        f.seed("board", &["u1"]);
+        let x = f.grant(
+            &caller("x"),
+            req(on_unit("board", "u1"), MIN, Priority::Normal, "x"),
+        );
+        let mut r = req(on_unit("board", "u1"), MIN, Priority::Normal, "a");
+        r.skip_checks = true;
+        f.queue(&caller("a"), r);
+        if absent {
+            *f.probe.absent.lock().unwrap() = Some(PathBuf::from("/dev/ttyACM9"));
+        }
+        f.end(&x.lease_id);
+        f.dispatch();
+        let offer = f.offered_lease(&holder("a"));
+        f.store
+            .tx(|tx| f.sched.claim(tx, &caller("a"), &offer))
+            .unwrap()
+    }
+
+    /// Final review: the warning was on a direct grant only.
+    #[test]
+    fn a_claimed_offer_carries_the_warning() {
+        assert_eq!(
+            claimed(true).warnings,
+            vec!["not present at /dev/ttyACM9; reach it another way".to_owned()]
+        );
+    }
+
+    #[test]
+    fn a_claimed_offer_of_a_present_device_has_no_warning() {
+        assert_eq!(claimed(false).warnings, Vec::<String>::new());
+    }
+
     #[test]
     fn a_grant_of_a_present_device_has_no_warning() {
         let mut f = fixture();

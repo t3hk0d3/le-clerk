@@ -8327,6 +8327,46 @@ mod cli {
                     let summary = body["summary"].to_string();
                     assert!(summary.contains("reach it another way"), "{summary}");
                 }
+
+                /// `sess-1` queued with `--skip-checks` behind `sess-x` and
+                /// claims the offer; the claim's answer.
+                fn claimed(env: &Env) -> Value {
+                    absent_device(env);
+                    let dir = env.dir("alpha");
+                    let skip = ["acquire", "dev/u1", "--for", "10m", "--skip-checks"];
+                    let x = |args: &[&str]| {
+                        json_of(
+                            env.agent("sess-x", &dir)
+                                .env(CLAUDE_PID, env.own_host("sess-x", &dir).to_string())
+                                .args(args),
+                        )
+                    };
+                    let theirs = lease_of(&x(&skip));
+                    queued_on(env, &dir, &skip);
+                    x(&["release", &theirs]);
+                    let mine = json_of(env.agent("sess-1", &dir).args(["leases", "--mine"]));
+                    assert_eq!(mine["leases"][0]["state"], "offered", "{mine}");
+                    let offer = lease_of(&mine["leases"][0]);
+                    json_of(env.agent("sess-1", &dir).args(["claim", &offer]))
+                }
+
+                /// Final review: the warning was on a direct grant only.
+                #[test]
+                fn a_claimed_offer_carries_the_warning() {
+                    let env = Env::new();
+                    let body = claimed(&env);
+                    let path = env.home().join("no-such-tty");
+                    assert_eq!(
+                        body["warnings"],
+                        json!([format!(
+                            "not present at {}; reach it another way",
+                            path.display()
+                        )]),
+                        "{body}"
+                    );
+                    let summary = body["summary"].to_string();
+                    assert!(summary.contains("reach it another way"), "{summary}");
+                }
             }
         }
 

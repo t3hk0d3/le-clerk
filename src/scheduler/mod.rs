@@ -462,6 +462,9 @@ pub struct Lease {
     /// In the answer to a `claim`: the holder's other queued requests for
     /// this unit, cancelled by it.
     pub cancelled_requests: Vec<RequestId>,
+    /// In the answer to a `claim`: what the holder should know, as a
+    /// grant's `warnings` (a device path with nothing at it).
+    pub warnings: Vec<String>,
 }
 
 /// A queued request as seen by its holder.
@@ -1463,12 +1466,7 @@ impl Scheduler {
     ) -> Result<AcquireOutcome, SchedulerError> {
         let mut warnings = Vec::new();
         let own_openers = if req.skip_checks {
-            if let Some(path) = self.health.absent_path(&unit.settings) {
-                warnings.push(format!(
-                    "not present at {}; reach it another way",
-                    path.display()
-                ));
-            }
+            warnings.extend(self.absent_warning(&unit.settings));
             Vec::new()
         } else {
             self.health
@@ -1522,6 +1520,14 @@ impl Scheduler {
             warnings,
             held_by,
         }))
+    }
+
+    /// The warning for a device whose path has nothing at it: the holder
+    /// reaches it another way (`skip_checks` vouched for it).
+    fn absent_warning(&self, settings: &UnitSettings) -> Option<String> {
+        self.health
+            .absent_path(settings)
+            .map(|path| format!("not present at {}; reach it another way", path.display()))
     }
 
     /// Cancel `who`'s queued requests for exactly the unit at `unit_row`,
@@ -1949,6 +1955,9 @@ impl Scheduler {
         let lease = leases::find_lease(tx, id)?.ok_or(SchedulerError::NotFound)?;
         let mut view = Self::lease_view(tx, lease)?;
         view.cancelled_requests = cancelled_requests;
+        // Offered without its health checks (`skip_checks`), or with the
+        // device gone since: either way the holder must know.
+        view.warnings.extend(self.absent_warning(&view.settings));
         Ok(view)
     }
 
@@ -1966,6 +1975,7 @@ impl Scheduler {
             overdue: held && lease.overdue,
             already: false,
             cancelled_requests: Vec::new(),
+            warnings: Vec::new(),
             id: lease.id,
             resource: resource.id,
             unit: unit.id.clone(),

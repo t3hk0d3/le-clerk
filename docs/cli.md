@@ -97,7 +97,7 @@ s), and the grant says "1h (default)". Declare an honest duration anyway.
   request already queued upgrades that request, keeping its place and
   re-checking at once (an offer already made stands). On a `device` unit
   whose path is missing it grants with a warning ("not present at <path>;
-  reach it another way").
+  reach it another way"), and `claim` of an offer says the same.
 - **`--note`** (on `release` and `confirm … clean`, or `clerk unit note`) records the state you
   leave the unit in, for the next holder: up to 500 characters, with its
   writer and time; an empty text clears it. Only the unit's holder or the
