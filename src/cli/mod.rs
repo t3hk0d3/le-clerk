@@ -684,6 +684,7 @@ mod tests {
                 "..." | "|" => break,
                 "<d>" => "5m".to_owned(),
                 "<type>" => "device".to_owned(),
+                "<pid>" => "4242".to_owned(),
                 _ if w.starts_with('<') && w.ends_with('>') => "x".to_owned(),
                 _ => w,
             };
@@ -710,6 +711,13 @@ mod tests {
             }
         }
         assert!(checked > 20, "only {checked} commands found");
+    }
+
+    #[test]
+    fn a_pid_placeholder_stands_for_a_number() {
+        let found = clerk_commands("Run `clerk hand <lease> --pid <pid>` now.\n");
+        assert_eq!(found.len(), 1);
+        assert!(Cli::try_parse_from(&found[0]).is_ok(), "{:?}", found[0]);
     }
 
     #[test]
