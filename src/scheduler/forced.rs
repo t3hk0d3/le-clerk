@@ -10,6 +10,7 @@ use crate::model::{
     Caller, EndCause, HolderRef, LeaseId, LeaseState, Priority, RequestId, ResourceId,
 };
 use crate::scheduler::dispatch::QueueSnapshot;
+use crate::scheduler::hand::process_held;
 use crate::scheduler::{Lease, Scheduler, SchedulerError, notify};
 use crate::store::inventory as inventory_sql;
 use crate::store::leases::{self, LeaseRow, RequestRow};
@@ -104,7 +105,9 @@ impl Scheduler {
     /// # Errors
     /// [`SchedulerError::NotFound`]; [`SchedulerError::BadState`] for an
     /// ended lease, an `ends_at` on a lease that is not held, or an
-    /// `interruptible` on one that is neither held nor offered.
+    /// `interruptible` on one that is neither held nor offered;
+    /// [`SchedulerError::ProcessHeld`] for making a process-held lease
+    /// interruptible.
     pub fn edit_lease(
         &self,
         tx: &Tx,
@@ -119,6 +122,9 @@ impl Scheduler {
                 && !matches!(lease.state, LeaseState::Held | LeaseState::Offered))
         {
             return Err(bad);
+        }
+        if edit.interruptible == Some(true) && process_held(&lease) {
+            return Err(SchedulerError::ProcessHeld);
         }
         if let Some(new_end) = edit.ends_at {
             let old_end = lease.ends_at.ok_or(StoreError::Corrupt("leases.ends_at"))?;

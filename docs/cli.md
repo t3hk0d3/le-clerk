@@ -188,7 +188,7 @@ two.
 | `admin link <a> <b>`, `admin unlink <a> <b>` | fix duplicate detection (`--scope-a`, `--scope-b`) |
 | `admin move <resource> --to user\|project:<path>` | change scope (`--from` when the id exists in several) |
 | `admin rename <resource> <new-id>` | a resource, or a unit with `--unit` (`--scope`) |
-| `admin edit-lease <lease>` | `--for`, `--priority`, `--interruptible true\|false` |
+| `admin edit-lease <lease>` | `--for`, `--priority`, `--interruptible true\|false` (never true for a process-held lease) |
 | `admin doctor [--fix]` | find (and repair) damage |
 | `admin export [--out f [--force]]`, `admin import --in f [--replace]` | back up and restore the inventory (`--out` makes a new `0600` file; `--force` overwrites, `--replace` overwrites existing resources) |
 

@@ -2518,6 +2518,44 @@ mod process_held {
         }
     }
 
+    /// Final review: nobody could answer a yield request of a process.
+    mod admin_edit_lease {
+        use leclerk::scheduler::LeaseEdit;
+
+        use super::*;
+
+        fn made_interruptible(f: &mut Fixture, lease: &LeaseId) -> Result<(), SchedulerError> {
+            let edit = LeaseEdit {
+                interruptible: Some(true),
+                ..LeaseEdit::default()
+            };
+            f.store
+                .tx(|tx| f.sched.edit_lease(tx, lease, edit))
+                .map(drop)
+        }
+
+        mod on_interruptible_for_a_process_held_lease {
+            use super::*;
+
+            #[test]
+            fn refuses_with_bad_state_saying_why() {
+                let mut f = fixture();
+                let (lease, _bench) = handed(&mut f);
+                let e = made_interruptible(&mut f, &lease).unwrap_err();
+                assert_eq!(e.code(), "bad_state");
+                assert!(e.to_string().contains("held by a process"), "{e}");
+            }
+
+            #[test]
+            fn leaves_it_not_interruptible() {
+                let mut f = fixture();
+                let (lease, _bench) = handed(&mut f);
+                made_interruptible(&mut f, &lease).unwrap_err();
+                assert!(!f.column::<bool>(&lease, "interruptible"));
+            }
+        }
+    }
+
     mod acquire_held_by {
         use super::*;
 

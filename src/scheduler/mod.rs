@@ -554,6 +554,12 @@ pub enum SchedulerError {
          cannot follow a process; acquire a unit of your own for the bench"
     )]
     Borrowed,
+    /// A process-held lease made interruptible.
+    #[error(
+        "this lease is held by a process, which cannot answer a yield request, so it cannot be \
+         interruptible"
+    )]
+    ProcessHeld,
     /// A note is too long.
     #[error(transparent)]
     Text(#[from] TextError),
@@ -575,7 +581,9 @@ impl ErrorCode for SchedulerError {
             SchedulerError::Retiring => "retiring",
             SchedulerError::NoUnits => "no_units",
             SchedulerError::BorrowerNotOverrun { .. } => "borrower_not_overrun",
-            SchedulerError::BadState { .. } | SchedulerError::Borrowed => "bad_state",
+            SchedulerError::BadState { .. }
+            | SchedulerError::Borrowed
+            | SchedulerError::ProcessHeld => "bad_state",
             SchedulerError::InvalidPid { .. } => "invalid_pid",
             SchedulerError::Text(e) => e.code(),
             SchedulerError::Store(e) => e.code(),
