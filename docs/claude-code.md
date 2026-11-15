@@ -159,7 +159,8 @@ handing session gets the notices while it lives; after it ends they stay
 pending and `clerk leases` shows them to you. A bench that already holds the
 device open does not block its own agent's `acquire` (the `not-open` check
 passes for the agent's own processes); if it does queue, a repeat
-`acquire` with `--skip-checks` upgrades the request. The agent leaves the
+`acquire` with `--skip-checks` upgrades the request, and the agent then
+hands the lease to the bench (`clerk hand`), since the grant is the agent's. The agent leaves the
 state of the board in `release --note`, and `clerk history` shows it to the
 next agent. The skill teaches all of this.
 

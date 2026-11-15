@@ -19,7 +19,9 @@ with a `Next:` line; follow it.
   sees it busy and your request would wait forever. Lease that one unit
   with `clerk acquire <resource>/<unit> --for <d> --skip-checks`: no gap,
   no restart. If you already queued for it, repeat the same acquire with
-  `--skip-checks`: it upgrades the queued request and keeps its place. An
+  `--skip-checks`: it upgrades the queued request and keeps its place. The
+  grant is yours, not a bench's: if the opener is a bench or container that
+  should keep the lease, then `clerk hand <lease> --pid <pid>`. An
   opener that is your own process (a descendant of your Claude Code process)
   does not block you anyway, and the grant says so. Never use `--override`
   for this. Never stop the job to lease it (another agent could take the

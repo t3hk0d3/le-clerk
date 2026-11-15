@@ -380,7 +380,10 @@ mod plugin {
             let line = "Piping to `jq` or `python`? Add `--json`.";
             let at = text.find(line).expect("the verbatim json line");
             let first = text.find("`clerk ").expect("a command");
-            assert!(at < first, "the line comes after the first command");
+            assert!(
+                at < first,
+                "the json line must come before the first command"
+            );
         }
 
         #[test]

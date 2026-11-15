@@ -52,9 +52,11 @@ when it exits. For a container use its host pid
 (`docker inspect -f '{{.State.Pid}}'`). Release it with a `--note` when you
 are done with the bench.
 
-**Your own bench or container already has the device open?** Repeat the same
-`clerk acquire` with `--skip-checks` (it upgrades your queued request).
-Use `--skip-checks`, never `--override`, for that.
+**Queued behind your own bench or container** (you acquired without
+`--held-by` and the device it has open blocked you)? Repeat the same
+`clerk acquire` with `--skip-checks`: it upgrades your queued request. The
+grant is then yours, not the bench's, so run `clerk hand <lease> --pid 4242`
+to let the bench hold it. Use `--skip-checks`, never `--override`, for that.
 
 ## How the clerk reaches you
 
