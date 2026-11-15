@@ -672,8 +672,9 @@ impl Scheduler {
                 "released",
                 &json!({ "lease": id, "paused": true }),
             )?;
-            self.finish(tx, &lease, EndCause::Released, true, now)?;
+            // Written first, so whoever the unit goes to next sees it.
             self.leave_note(tx, &lease, note)?;
+            self.finish(tx, &lease, EndCause::Released, true, now)?;
             return Self::view(tx, id);
         }
         if lease.state != LeaseState::Held {
@@ -683,10 +684,11 @@ impl Scheduler {
             && !lease.overdue
             && !Self::stays_past_end(tx, &lease)?
         {
-            self.expire(tx, &lease)?;
             self.leave_note(tx, &lease, note)?;
+            self.expire(tx, &lease)?;
             return Self::view(tx, id);
         }
+        self.leave_note(tx, &lease, note)?;
         let window = millis(Duration::from_secs(self.config.cleanup_window));
         self.start_cleanup(
             tx,
@@ -699,12 +701,13 @@ impl Scheduler {
             ),
         )?;
         audit::record(tx, now, who, "released", &json!({ "lease": id }))?;
-        self.leave_note(tx, &lease, note)?;
         Self::view(tx, id)
     }
 
     /// Write the note a holder leaves with `lease`, when it gave one:
-    /// an empty text clears it.
+    /// an empty text clears it. Called before the lease ends or starts
+    /// cleaning, so a waiter handed the unit in the same transaction sees
+    /// the note.
     fn leave_note(
         &self,
         tx: &Tx,
@@ -891,8 +894,9 @@ impl Scheduler {
         let lease = Self::open_cleanup(tx, who, id, now)?;
         audit::record(tx, now, who, "cleanup_confirmed", &json!({ "lease": id }))?;
         let cause = lease.cleanup_cause.unwrap_or(EndCause::Released);
-        self.finish(tx, &lease, cause, true, now)?;
+        // Written first, so whoever the unit goes to next sees it.
         self.leave_note(tx, &lease, note)?;
+        self.finish(tx, &lease, cause, true, now)?;
         Ok(None)
     }
 

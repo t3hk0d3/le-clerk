@@ -1871,6 +1871,26 @@ mod units {
             }
         }
 
+        /// Final review: the note is written before the unit is handed on.
+        mod on_confirm_clean_with_a_note_and_someone_waiting {
+            use super::*;
+
+            #[test]
+            fn the_waiters_offer_carries_the_note() {
+                let mut f = fixture();
+                let lease = held(&mut f);
+                f.queue(&agent("s2"), req("board", MIN, Priority::Normal, "next"));
+                release_noted(&mut f, &agent("s1"), &lease, None).unwrap();
+                confirm_noted(&mut f, &agent("s1"), &lease, Some("wiped")).unwrap();
+                let offer = f.offered_lease(&agent("s2").holder);
+                let seen = f
+                    .store
+                    .tx(|tx| f.sched.get_lease(tx, &agent("s2"), &offer))
+                    .unwrap();
+                assert_eq!(seen.unit_note.unwrap().text, "wiped");
+            }
+        }
+
         /// Final review: a decline used to drop the note without a word.
         mod on_declining_an_offer_with_a_note {
             use super::*;
