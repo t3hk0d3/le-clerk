@@ -351,6 +351,7 @@ mod not_open {
         HealthContext {
             host: Some(host),
             benches: Vec::new(),
+            session_id: None,
         }
     }
 
@@ -411,7 +412,18 @@ mod not_open {
 
     impl Orphan {
         fn open(path: &Path) -> Self {
-            let out = Command::new("sh")
+            Self::open_in(path, None)
+        }
+
+        /// As [`Orphan::open`], with `CLAUDE_CODE_SESSION_ID` set to
+        /// `session` in its environment, or unset for `None`.
+        fn open_in(path: &Path, session: Option<&str>) -> Self {
+            let mut sh = Command::new("sh");
+            match session {
+                Some(id) => sh.env(SESSION_VAR, id),
+                None => sh.env_remove(SESSION_VAR),
+            };
+            let out = sh
                 .arg("-c")
                 .arg("exec 3<\"$1\"; sleep 30 >/dev/null 2>&1 & echo $!")
                 .arg("sh")
@@ -439,6 +451,84 @@ mod not_open {
             unsafe {
                 libc::kill(libc::pid_t::try_from(self.0).unwrap(), libc::SIGKILL);
             }
+        }
+    }
+
+    const SESSION_VAR: &str = "CLAUDE_CODE_SESSION_ID";
+
+    /// The context of agent session `s1`, hosted by this process.
+    fn session_s1() -> HealthContext {
+        HealthContext {
+            session_id: Some("s1".to_owned()),
+            ..hosted_by(this_host())
+        }
+    }
+
+    /// Live check 2026-11-16: a bench started with `&` is reparented away
+    /// from the agent's host, but its environment still names the session.
+    mod on_an_opener_that_inherited_the_requesting_session {
+        use super::*;
+
+        #[test]
+        fn passes() {
+            let f = tempfile::NamedTempFile::new().unwrap();
+            let _orphan = Orphan::open_in(f.path(), Some("s1"));
+            assert_eq!(not_open_for(&session_s1(), f.path()), HealthResult::Healthy);
+        }
+
+        #[test]
+        fn reports_it_as_own() {
+            let f = tempfile::NamedTempFile::new().unwrap();
+            let orphan = Orphan::open_in(f.path(), Some("s1"));
+            let openers = health::openers(f.path(), &session_s1()).unwrap();
+            assert_eq!(openers.len(), 1);
+            assert_eq!(openers[0].pid, orphan.0);
+            assert!(openers[0].own, "{openers:?}");
+        }
+    }
+
+    mod on_an_opener_of_another_session {
+        use super::*;
+
+        #[test]
+        fn fails_naming_it() {
+            let f = tempfile::NamedTempFile::new().unwrap();
+            let orphan = Orphan::open_in(f.path(), Some("s2"));
+            let msg = unhealthy(not_open_for(&session_s1(), f.path()));
+            assert_eq!(msg, format!("open by pid {} (sleep)", orphan.0));
+        }
+
+        #[test]
+        fn reports_it_as_not_own() {
+            let f = tempfile::NamedTempFile::new().unwrap();
+            let _orphan = Orphan::open_in(f.path(), Some("s2"));
+            let openers = health::openers(f.path(), &session_s1()).unwrap();
+            assert_eq!(openers.len(), 1);
+            assert!(!openers[0].own, "{openers:?}");
+        }
+    }
+
+    mod on_an_opener_naming_no_session {
+        use super::*;
+
+        #[test]
+        fn fails_naming_it() {
+            let f = tempfile::NamedTempFile::new().unwrap();
+            let orphan = Orphan::open_in(f.path(), None);
+            let msg = unhealthy(not_open_for(&session_s1(), f.path()));
+            assert_eq!(msg, format!("open by pid {} (sleep)", orphan.0));
+        }
+    }
+
+    mod on_an_unreadable_environment {
+        use super::*;
+
+        /// Pid 1's environment is another user's, unless run as root,
+        /// when it carries no session; a pid not running has none.
+        #[test]
+        fn names_no_session() {
+            assert_eq!(health::session_of(1), None);
+            assert_eq!(health::session_of(u32::MAX - 1), None);
         }
     }
 
@@ -596,6 +686,7 @@ mod not_open {
             HealthContext {
                 host: None,
                 benches: vec![bench],
+                session_id: None,
             }
         }
 

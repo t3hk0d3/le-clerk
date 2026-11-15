@@ -312,7 +312,19 @@ struct Orphan(u32);
 
 impl Orphan {
     fn open(path: &Path) -> Self {
-        let out = std::process::Command::new("sh")
+        Self::open_in(path, None)
+    }
+
+    /// As [`Orphan::open`], started by agent session `session`: its
+    /// environment names it, as a bench an agent backgrounds with `&`
+    /// inherits it. `None` leaves the variable unset.
+    fn open_in(path: &Path, session: Option<&str>) -> Self {
+        let mut sh = std::process::Command::new("sh");
+        match session {
+            Some(id) => sh.env(SESSION_VAR, id),
+            None => sh.env_remove(SESSION_VAR),
+        };
+        let out = sh
             .arg("-c")
             .arg("exec 3<\"$1\"; sleep 300 >/dev/null 2>&1 & echo $!")
             .arg("sh")
@@ -6301,6 +6313,105 @@ mod cli {
                     "{next}"
                 );
                 assert!(next.contains("another agent's process"), "{next}");
+            }
+        }
+
+        /// Live check 2026-11-16: a bench the agent started with `&` is
+        /// reparented, but its environment names the agent's session.
+        mod on_a_unit_open_by_a_reparented_process_of_the_agent {
+            use super::*;
+
+            fn acquired(env: &Env) -> (Value, Orphan) {
+                let path = device(env);
+                let opener = Orphan::open_in(&path, Some("sess-1"));
+                let dir = env.dir("alpha");
+                let body = json_of(
+                    env.agent("sess-1", &dir)
+                        .args(["acquire", "dev/u1", "--for", "10m"]),
+                );
+                (body, opener)
+            }
+
+            #[test]
+            fn grants_it() {
+                let env = Env::new();
+                let (body, _opener) = acquired(&env);
+                assert_eq!(body["outcome"], "granted", "{body}");
+            }
+
+            #[test]
+            fn the_grant_names_the_process_as_the_agents_own() {
+                let env = Env::new();
+                let (body, opener) = acquired(&env);
+                assert_eq!(
+                    body["own_openers"],
+                    json!([{"pid": opener.0, "command": "sleep", "own": true}]),
+                    "{body}"
+                );
+            }
+        }
+
+        /// `sess-b`, running, started a process that holds `dev/u1` open
+        /// and was reparented; `sess-1` asks for the unit.
+        mod on_a_unit_open_by_a_reparented_process_of_another_agent {
+            use super::*;
+
+            fn queued(env: &Env) -> (Value, Orphan) {
+                let path = device(env);
+                let dir = env.dir("alpha");
+                let b = env
+                    .agent("sess-b", &dir)
+                    .env(CLAUDE_PID, env.own_host("sess-b", &dir).to_string())
+                    .args(["leases", "--mine"])
+                    .output()
+                    .unwrap();
+                assert!(b.status.success(), "{b:?}");
+                let opener = Orphan::open_in(&path, Some("sess-b"));
+                let out = env
+                    .agent("sess-1", &dir)
+                    .args(["acquire", "dev/u1", "--for", "10m"])
+                    .output()
+                    .unwrap();
+                assert_eq!(out.status.code(), Some(6), "{out:?}");
+                (serde_json::from_slice(&out.stdout).unwrap(), opener)
+            }
+
+            #[test]
+            fn blocked_by_names_it_as_another_agents_and_not_own() {
+                let env = Env::new();
+                let (body, opener) = queued(&env);
+                let openers = &body["blocked_by"]["units"][0]["openers"];
+                assert_eq!(
+                    openers,
+                    &json!([{"pid": opener.0, "command": "sleep", "own": false,
+                             "another_session": true}]),
+                    "{body}"
+                );
+            }
+        }
+
+        /// A process naming a session that is not running is nobody's.
+        mod on_a_unit_open_by_a_process_of_a_session_not_running {
+            use super::*;
+
+            #[test]
+            fn blocked_by_does_not_name_it_as_another_agents() {
+                let env = Env::new();
+                let path = device(&env);
+                let opener = Orphan::open_in(&path, Some("sess-gone"));
+                let dir = env.dir("alpha");
+                let out = env
+                    .agent("sess-1", &dir)
+                    .args(["acquire", "dev/u1", "--for", "10m"])
+                    .output()
+                    .unwrap();
+                assert_eq!(out.status.code(), Some(6), "{out:?}");
+                let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+                assert_eq!(
+                    body["blocked_by"]["units"][0]["openers"],
+                    json!([{"pid": opener.0, "command": "sleep", "own": false}]),
+                    "{body}"
+                );
             }
         }
 

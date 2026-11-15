@@ -2892,6 +2892,7 @@ mod health_context {
                 vec![HealthContext {
                     host: Some(host(4242)),
                     benches: Vec::new(),
+                    session_id: Some("s1".to_owned()),
                 }]
             );
         }

@@ -1771,7 +1771,8 @@ impl Scheduler {
     /// Name, for `who`, the processes holding open each unit that failed
     /// `not-open`: its own ones, and those of another agent session (whose
     /// host, or a bench it handed a lease to, is running and is the opener
-    /// or its ancestor).
+    /// or its ancestor; or that is running and is named in the opener's
+    /// environment).
     fn mark_openers(
         &self,
         tx: &Tx,
@@ -1809,10 +1810,25 @@ impl Scheduler {
             blocked.openers = self.health.openers(&spec, &unit.settings, &ctx);
             for opener in blocked.openers.iter_mut().filter(|o| !o.own) {
                 opener.another_session =
-                    others.iter().any(|h| health::descends_from(opener.pid, h));
+                    others.iter().any(|h| health::descends_from(opener.pid, h))
+                        || Self::started_by_another_session(tx, opener.pid, mine)?;
             }
         }
         Ok(())
+    }
+
+    /// Whether the environment of process `pid` names a running agent
+    /// session other than `mine`: one that started it, wherever it was
+    /// reparented.
+    fn started_by_another_session(
+        tx: &Tx,
+        pid: u32,
+        mine: Option<&str>,
+    ) -> Result<bool, SchedulerError> {
+        match health::session_of(pid) {
+            Some(session) if Some(session.as_str()) != mine => hand::session_running(tx, &session),
+            _ => Ok(false),
+        }
     }
 
     /// The remaining time of live leases on the identity groups of the

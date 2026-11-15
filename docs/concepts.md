@@ -109,10 +109,12 @@ stopping the job; it never takes a unit from a lease holder, and it is
 logged. A repeat `acquire` with `--skip-checks` upgrades a request already
 queued. For an agent the `not-open` check already lets its own processes
 through: an opener that is the agent's Claude Code process, one of its
-descendants, or a process holding another of the session's leases does not
-count, and the grant says the unit is open by the agent's own process. An
-opener elsewhere, or one whose ancestry cannot be read, still blocks, and
-`blocked_by` names its pid and command. `--skip-checks` also grants a device
+descendants, a process that inherited the agent's session (its environment
+names it, as a bench started with `&` and reparented still does), or a
+process holding another of the session's leases does not count, and the
+grant says the unit is open by the agent's own process. An opener
+elsewhere, or one whose ancestry and environment cannot be read, still
+blocks, and `blocked_by` names its pid and command. `--skip-checks` also grants a device
 missing at its path, with a warning.
 
 ## The lease lifecycle

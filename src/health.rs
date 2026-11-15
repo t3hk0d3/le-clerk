@@ -143,6 +143,10 @@ pub struct HealthContext {
     /// its session handed them (its benches, spec §13.1). Empty for anyone
     /// else.
     pub benches: Vec<Host>,
+    /// The requesting agent's session id: a process whose environment
+    /// carries it (`CLAUDE_CODE_SESSION_ID`, inherited from the agent) is
+    /// the agent's own, wherever it was reparented. `None` for anyone else.
+    pub session_id: Option<String>,
 }
 
 /// A process holding a device open.
@@ -152,10 +156,12 @@ pub struct Opener {
     /// Its command name (`/proc/<pid>/comm`).
     pub command: String,
     /// It is the requesting agent's host or one of its benches, or
-    /// descends from one.
+    /// descends from one, or its environment names the requesting
+    /// agent's session.
     pub own: bool,
-    /// It descends from another agent session's host; absent from the
-    /// answer otherwise. [`openers`] leaves it false: only the scheduler
+    /// It descends from another live agent session's host or bench, or
+    /// its environment names that session; absent from the answer
+    /// otherwise. [`openers`] leaves it false: only the scheduler
     /// knows the other sessions.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub another_session: bool,
@@ -580,13 +586,44 @@ pub fn openers(path: &Path, ctx: &HealthContext) -> io::Result<Vec<Opener>> {
             found.push(Opener {
                 pid,
                 command: comm.trim().to_owned(),
-                own: roots.iter().any(|root| descends(pid, *root, parent_of)),
+                own: roots.iter().any(|root| descends(pid, *root, parent_of))
+                    || ctx
+                        .session_id
+                        .as_deref()
+                        .is_some_and(|mine| session_of(pid).as_deref() == Some(mine)),
                 another_session: false,
             });
         }
     }
     found.sort_by_key(|o| o.pid);
     Ok(found)
+}
+
+/// The variable naming a Claude Code session in its processes'
+/// environments; a process started by an agent inherits it.
+const SESSION_VAR: &str = "CLAUDE_CODE_SESSION_ID";
+
+/// The agent session process `pid` was started by: the
+/// `CLAUDE_CODE_SESSION_ID` its environment carries. `None` when it
+/// carries none, or its environment cannot be read (another user's
+/// process, one gone).
+#[must_use]
+pub fn session_of(pid: u32) -> Option<String> {
+    session_in(&fs::read(format!("/proc/{pid}/environ")).ok()?)
+}
+
+/// The non-empty `CLAUDE_CODE_SESSION_ID` in `environ`, NUL-separated
+/// `KEY=value` entries as `/proc/<pid>/environ` has them.
+fn session_in(environ: &[u8]) -> Option<String> {
+    environ
+        .split(|b| *b == 0)
+        .find_map(|entry| {
+            entry
+                .strip_prefix(SESSION_VAR.as_bytes())?
+                .strip_prefix(b"=")
+        })
+        .filter(|value| !value.is_empty())
+        .map(|value| String::from_utf8_lossy(value).into_owned())
 }
 
 /// Whether process `pid` is `host` or descends from it, while `host`
@@ -723,6 +760,28 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn the_session_variable_names_the_session() {
+        let environ = b"PATH=/bin\0CLAUDE_CODE_SESSION_ID=s1\0HOME=/h\0";
+        assert_eq!(session_in(environ), Some("s1".to_owned()));
+    }
+
+    #[test]
+    fn an_environment_without_it_names_none() {
+        assert_eq!(session_in(b"PATH=/bin\0HOME=/h\0"), None);
+    }
+
+    #[test]
+    fn an_empty_session_variable_names_none() {
+        assert_eq!(session_in(b"CLAUDE_CODE_SESSION_ID=\0"), None);
+    }
+
+    #[test]
+    fn a_longer_variable_name_is_not_the_session_variable() {
+        assert_eq!(session_in(b"XCLAUDE_CODE_SESSION_ID=s1\0"), None);
+        assert_eq!(session_in(b"CLAUDE_CODE_SESSION_ID_X=s1\0"), None);
     }
 
     /// Parent links as `(child, parent)` pairs; any other pid's

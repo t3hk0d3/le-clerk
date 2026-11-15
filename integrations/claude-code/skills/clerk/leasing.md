@@ -22,8 +22,8 @@ with a `Next:` line; follow it.
   `--skip-checks`: it upgrades the queued request and keeps its place. The
   grant is yours, not a bench's: if the opener is a bench or container that
   should keep the lease, then `clerk hand <lease> --pid 4242` (its pid). An
-  opener that is your own process (a descendant of your Claude Code process)
-  does not block you anyway, and the grant says so. Never use `--override`
+  opener started by your session (a descendant of your Claude Code process,
+  or a process that inherited your session) does not block you anyway, and the grant says so. Never use `--override`
   for this. Never stop the job to lease it (another agent could take the
   unit in between), and never use `--skip-checks` to get past a check that
   says something is wrong. It never takes a unit from a lease holder, and

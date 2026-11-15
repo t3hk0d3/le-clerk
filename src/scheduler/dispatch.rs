@@ -37,6 +37,7 @@ pub(super) fn health_context(tx: &Tx, holder: &HolderRef) -> Result<HealthContex
         HolderRef::AgentSession { session_id } => HealthContext {
             host: sessions::current_host(tx, session_id)?,
             benches: hand::benches_of(tx, session_id)?,
+            session_id: Some(session_id.clone()),
         },
         HolderRef::CliProcess { .. } | HolderRef::User { .. } => HealthContext::default(),
     })
