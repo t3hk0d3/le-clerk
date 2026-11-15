@@ -3777,11 +3777,24 @@ mod cli {
             let mut child = spawn(&env, &["wait"], None);
             let out = lines(&mut child);
             free(&env, "x", &theirs);
-            let line = out.recv_timeout(PATIENCE).unwrap();
+            // Other notices of the same transaction (a `lease_ended`) may
+            // come first; the offer must come by the deadline.
+            let deadline = Instant::now() + PATIENCE;
+            let mut seen = Vec::new();
+            let offered = loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                let Ok(line) = out.recv_timeout(left) else {
+                    break false;
+                };
+                let notice: Value = serde_json::from_str(&line).unwrap();
+                if notice["kind"] == "offered" {
+                    break true;
+                }
+                seen.push(notice);
+            };
             let _ = child.kill();
             let _ = child.wait();
-            let notice: Value = serde_json::from_str(&line).unwrap();
-            assert_eq!(notice["kind"], "offered", "{notice}");
+            assert!(offered, "no offer; saw {seen:?}");
         }
 
         mod on_once {
