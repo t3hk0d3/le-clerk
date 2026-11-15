@@ -126,6 +126,11 @@ mod config {
         }
 
         #[test]
+        fn take_an_hour_for_a_lease_without_for() {
+            assert_eq!(Config::default().default_duration, 3600);
+        }
+
+        #[test]
         fn have_the_documented_values() {
             let cfg = Config::default();
             assert_eq!(
@@ -203,6 +208,28 @@ mod config {
                 "notice_retention_days",
             ] {
                 assert_eq!(invalid_key(&format!("{key} = 0\n")), key);
+            }
+        }
+
+        #[test]
+        fn rejects_a_default_duration_of_zero_or_over_30_days() {
+            for v in ["0", "2592001"] {
+                assert_eq!(
+                    invalid_key(&format!("default_duration = {v}\n")),
+                    "default_duration",
+                    "{v}"
+                );
+            }
+        }
+
+        #[test]
+        fn accepts_a_default_duration_of_one_second_or_30_days() {
+            for v in ["1", "2592000"] {
+                let dir = tempfile::tempdir().unwrap();
+                let paths = paths_in(dir.path());
+                std::fs::create_dir_all(paths.config.parent().unwrap()).unwrap();
+                std::fs::write(&paths.config, format!("default_duration = {v}\n")).unwrap();
+                assert!(Config::load(&paths).is_ok(), "{v}");
             }
         }
 

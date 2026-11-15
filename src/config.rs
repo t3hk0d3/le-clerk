@@ -30,6 +30,9 @@ pub const RETENTION_DAYS: u64 = 90;
 /// How long delivered notices, and notices nobody will take, are kept, days.
 pub const NOTICE_RETENTION_DAYS: u64 = 7;
 
+/// The duration `acquire` and `run` take without `--for`, seconds.
+pub const DEFAULT_DURATION_SECS: u64 = 3600;
+
 /// Timing configuration; every value is in seconds except the ratio and the
 /// retention periods (days).
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -56,6 +59,9 @@ pub struct Config {
     /// Days a delivered notice, and a notice for a holder that is gone, is
     /// kept.
     pub notice_retention_days: u64,
+    /// The duration `acquire` and `run` use without `--for`: positive, at
+    /// most 30 days.
+    pub default_duration: u64,
 }
 
 impl Default for Config {
@@ -71,6 +77,7 @@ impl Default for Config {
             reconnect_grace: RECONNECT_GRACE_SECS,
             retention_days: RETENTION_DAYS,
             notice_retention_days: NOTICE_RETENTION_DAYS,
+            default_duration: DEFAULT_DURATION_SECS,
         }
     }
 }
@@ -97,7 +104,8 @@ pub enum ConfigError {
     /// A value is out of range; `key` names it.
     #[error(
         "invalid config value for {key}: windows, timeouts and retention periods must be \
-         positive, warning_lead_ratio between 0 and 1"
+         positive, warning_lead_ratio between 0 and 1, default_duration between 1 second and 30 \
+         days"
     )]
     Invalid {
         /// The offending key.
@@ -145,7 +153,8 @@ impl Config {
 
     /// Check the values: `warning_lead_ratio` is a number in `[0, 1]`, and
     /// the cleanup, claim and yield windows, the health timeout and the
-    /// retention periods are positive.
+    /// retention periods are positive, and `default_duration` is between one
+    /// second and 30 days.
     ///
     /// # Errors
     /// [`ConfigError::Invalid`] naming the first offending key.
@@ -166,6 +175,11 @@ impl Config {
             if value == 0 {
                 return Err(ConfigError::Invalid { key });
             }
+        }
+        if !(1..=crate::duration::MAX_FOR.as_secs()).contains(&self.default_duration) {
+            return Err(ConfigError::Invalid {
+                key: "default_duration",
+            });
         }
         Ok(())
     }

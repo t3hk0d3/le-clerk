@@ -255,6 +255,7 @@ health_timeout = 10         # one health check's limit
 reconnect_grace = 60        # an agent's leases after its Claude Code exits
 retention_days = 90         # days (not seconds): ended leases and the audit log
 notice_retention_days = 7   # days: delivered notices, and notices nobody will take
+default_duration = 3600     # `acquire` and `run` without --for (1 s to 30 days); the CLI reads it
 ```
 
 The daemon sweeps once a day, and at start, for what is past retention.

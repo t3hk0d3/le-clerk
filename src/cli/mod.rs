@@ -87,8 +87,12 @@ enum Command {
         #[command(subcommand)]
         action: inventory::UnitAction,
     },
-    /// Units, holders, queues, health and dirty flags.
-    Status,
+    /// Units, holders, queues, health and dirty flags; with a target, only
+    /// that resource or unit.
+    Status {
+        /// `<resource>` or `<resource>/<unit>`.
+        target: Option<String>,
+    },
     /// List resources, optionally only those carrying every given tag.
     Resources(views::TagFilter),
     /// Live leases (or with --mine, this agent session's leases).
@@ -215,7 +219,7 @@ impl Command {
             Self::Daemon { .. } => "daemon",
             Self::Resource { action } => action.name(),
             Self::Unit { action } => action.name(),
-            Self::Status => "status",
+            Self::Status { .. } => "status",
             Self::Resources(_) => "resources",
             Self::Leases { .. } => "leases",
             Self::Queue { .. } => "queue",
@@ -428,9 +432,13 @@ fn parse_failure(e: &clap::Error) -> ExitCode {
     let agent = std::env::var_os(caller::SESSION_VAR).is_some_and(|v| !v.is_empty());
     let json_wanted = json_flag
         || std::env::var("CLERK_AGENT_FORMAT").is_ok_and(|f| matches!(f.trim(), "json" | "human"));
-    if agent && !json_wanted {
-        // An agent mistyping a command reads the same Markdown errors.
-        out = out.for_agent("usage").markdown();
+    if agent {
+        // An agent mistyping a command reads the same errors, next step
+        // included: Markdown unless it asked for JSON.
+        out = out.for_agent("usage");
+        if !json_wanted {
+            out = out.markdown();
+        }
     }
     out.fail(UsageError(message))
 }
@@ -469,7 +477,7 @@ async fn dispatch(ctx: &Ctx, command: Command) -> anyhow::Result<()> {
         } => manage_daemon(ctx, action).await,
         Command::Resource { action } => inventory::resource(ctx, action).await,
         Command::Unit { action } => inventory::unit(ctx, action).await,
-        Command::Status => views::status(ctx).await,
+        Command::Status { target } => views::status(ctx, target.as_deref()).await,
         Command::Resources(filter) => views::resources(ctx, filter.tags).await,
         Command::Leases { mine } => views::leases(ctx, mine).await,
         Command::Queue { resource } => views::queue(ctx, &resource).await,

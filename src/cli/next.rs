@@ -4,6 +4,7 @@
 //! the next step instead.
 
 use leclerk::health::PATH_MISSING;
+use leclerk::model::{DESCRIPTION_MAX_CHARS, TAG_MAX_CHARS, TAGS_MAX, USAGE_MAX_BYTES};
 use serde_json::{Value, json};
 
 use super::views::dirty_explanation;
@@ -37,20 +38,44 @@ pub fn hide_ended_times(value: &mut Value) {
 }
 
 /// The next step after an error with `code`, for the end of its message.
+/// Only the errors about where a lease or request stands send the agent to
+/// `clerk leases --mine`; a validation error says the limit and the fix.
 #[must_use]
-pub fn after_error(code: &str) -> &'static str {
+pub fn after_error(code: &str) -> String {
+    let fixed = match code {
+        "description_too_long" => format!(
+            "Fix the command: keep the description to {DESCRIPTION_MAX_CHARS} characters or \
+             fewer, and put the board's state in a note (`--note`)."
+        ),
+        "description_multiline" => {
+            "Fix the command: write the description on one line, and put longer text in the \
+             usage or a note (`--note`)."
+                .to_owned()
+        }
+        "usage_too_long" => format!(
+            "Fix the command: keep the usage to {USAGE_MAX_BYTES} bytes or fewer, and run it \
+             again."
+        ),
+        "too_many_tags" => {
+            format!("Fix the command: give at most {TAGS_MAX} tags, and run it again.")
+        }
+        "invalid_tag" => format!(
+            "Fix the command: a tag is 1-{TAG_MAX_CHARS} lowercase letters, digits or '-', and \
+             run it again."
+        ),
+        _ => String::new(),
+    };
+    if !fixed.is_empty() {
+        return fixed;
+    }
     match code {
         "usage_error"
         | "invalid_request"
+        | "invalid_input"
         | "invalid_argument"
         | "invalid_id"
         | "invalid_settings"
-        | "invalid_tag"
-        | "too_many_tags"
         | "conflicting_tag_edit"
-        | "description_multiline"
-        | "description_too_long"
-        | "usage_too_long"
         | "unknown_placeholder"
         | "health_empty"
         | "health_blank_command"
@@ -59,7 +84,7 @@ pub fn after_error(code: &str) -> &'static str {
         | "settings_empty_field"
         | "settings_zero_port"
         | "extend_not_later" => "Fix the command as the message says and run it again.",
-        "duplicate_in_scope" => {
+        "duplicate_in_scope" | "already_exists" => {
             "It is registered already: use the existing resource and unit the message names."
         }
         "ambiguous_duplicate" => {
@@ -74,11 +99,26 @@ pub fn after_error(code: &str) -> &'static str {
              confirm the cleanup, or ask the user."
         }
         "device_absent" => "Check the device: tell the user (unplugged?) or fix the unit's --path.",
+        "no_units" => "Add a unit to the resource (`clerk unit add`) or ask for another resource.",
+        "id_clash"
+        | "import_clash"
+        | "link_conflict"
+        | "not_directly_linked"
+        | "scope_not_allowed" => {
+            "Change the command as the message says, or ask the user how to go on."
+        }
+        "busy" => "Try again in a moment.",
         "daemon_unavailable"
         | "daemon_unresponsive"
         | "engine_unavailable"
         | "internal_error"
-        | "database_error" => {
+        | "database_error"
+        | "io_error"
+        | "json_error"
+        | "migration_error"
+        | "corrupt_database"
+        | "store_too_new"
+        | "socket_path_too_long" => {
             "Try again in a moment; if it fails again, tell the user the clerk is not working."
         }
         "protocol_mismatch" => {
@@ -90,8 +130,18 @@ pub fn after_error(code: &str) -> &'static str {
         }
         "daemon_stopping" => "Tell the user the clerk daemon is stopped.",
         "not_found" => "Run `clerk leases --mine` or `clerk resources` to see where you stand.",
-        _ => "Run `clerk leases --mine` to see where you stand.",
+        // Errors about the state of a lease or request.
+        "bad_state"
+        | "not_holder"
+        | "not_yours"
+        | "already_held"
+        | "extension_used"
+        | "retiring"
+        | "borrower_not_overrun"
+        | "queue_dropped" => WHERE_YOU_STAND,
+        _ => "Do what the message says, or tell the user if it does not help.",
     }
+    .to_owned()
 }
 
 /// `message` ending with the next step for `code` (unchanged when it
@@ -99,6 +149,7 @@ pub fn after_error(code: &str) -> &'static str {
 #[must_use]
 pub fn error_message(code: &str, message: &str) -> String {
     let next = after_error(code);
+    let next = next.as_str();
     let message = message.trim_end();
     if message.ends_with(next) {
         return message.to_owned();
@@ -638,6 +689,66 @@ mod tests {
             "extend_not_later",
         ] {
             assert!(after_error(code).starts_with("Fix the command"), "{code}");
+        }
+    }
+
+    mod cli_errors {
+        use super::*;
+
+        #[test]
+        fn a_description_too_long_says_the_limit_and_to_put_state_in_a_note() {
+            let next = after_error("description_too_long");
+            assert!(next.contains("200 characters"), "{next}");
+            assert!(
+                next.contains("put the board's state in a note (`--note`)"),
+                "{next}"
+            );
+            assert!(!next.contains("leases --mine"), "{next}");
+        }
+
+        #[test]
+        fn other_validation_errors_say_their_limit() {
+            assert!(after_error("usage_too_long").contains("4096 bytes"));
+            assert!(after_error("too_many_tags").contains("16 tags"));
+            assert!(after_error("invalid_tag").contains("1-32"));
+        }
+
+        #[test]
+        fn a_usage_error_says_to_fix_the_command_without_the_lease_list() {
+            let next = after_error("usage_error");
+            assert!(next.starts_with("Fix the command"), "{next}");
+            assert!(!next.contains("leases --mine"), "{next}");
+        }
+
+        #[test]
+        fn state_errors_say_where_you_stand() {
+            for code in [
+                "not_found",
+                "bad_state",
+                "not_holder",
+                "not_yours",
+                "already_held",
+            ] {
+                let next = after_error(code);
+                assert!(next.contains("clerk leases --mine"), "{code}: {next}");
+            }
+        }
+
+        #[test]
+        fn no_other_error_sends_the_agent_to_the_lease_list() {
+            for code in [
+                "usage_error",
+                "invalid_id",
+                "description_too_long",
+                "device_absent",
+                "override_required",
+                "daemon_unavailable",
+                "already_exists",
+                "something_new",
+            ] {
+                let next = after_error(code);
+                assert!(!next.contains("leases --mine"), "{code}: {next}");
+            }
         }
     }
 

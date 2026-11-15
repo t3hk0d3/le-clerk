@@ -8244,6 +8244,451 @@ mod cli {
             }
         }
     }
+
+    /// Per-error next steps for agents (spec 13.7).
+    mod cli_errors {
+        use super::*;
+
+        mod on_description_too_long {
+            use super::*;
+
+            fn too_long(env: &Env, dir: &Path) -> Value {
+                let long = "x".repeat(201);
+                error_of(
+                    env.agent("sess-1", dir).args([
+                        "resource",
+                        "create",
+                        "probe",
+                        "--type",
+                        "generic",
+                        "--description",
+                        &long,
+                    ]),
+                    2,
+                )
+            }
+
+            #[test]
+            fn next_says_the_limit() {
+                let env = Env::new();
+                let error = too_long(&env, &env.dir("alpha"));
+                assert_eq!(error["code"], "description_too_long", "{error}");
+                assert!(
+                    error["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("200 characters"),
+                    "{error}"
+                );
+            }
+
+            #[test]
+            fn next_says_to_put_state_in_a_note() {
+                let env = Env::new();
+                let error = too_long(&env, &env.dir("alpha"));
+                assert!(
+                    error["message"]
+                        .as_str()
+                        .unwrap()
+                        .ends_with("put the board's state in a note (`--note`)."),
+                    "{error}"
+                );
+            }
+
+            #[test]
+            fn next_does_not_send_the_agent_to_its_leases() {
+                let env = Env::new();
+                let error = too_long(&env, &env.dir("alpha"));
+                assert!(
+                    !error["message"].as_str().unwrap().contains("leases --mine"),
+                    "{error}"
+                );
+            }
+        }
+
+        mod on_a_usage_error {
+            use super::*;
+
+            #[test]
+            fn next_says_to_fix_the_command_and_not_to_list_leases() {
+                let env = Env::new();
+                let error = error_of(
+                    env.agent("sess-1", &env.dir("alpha"))
+                        .args(["status", "--bogus"]),
+                    2,
+                );
+                let message = error["message"].as_str().unwrap();
+                assert!(
+                    message.ends_with("Fix the command as the message says and run it again."),
+                    "{error}"
+                );
+                assert!(!message.contains("leases --mine"), "{error}");
+            }
+        }
+
+        mod on_not_found {
+            use super::*;
+
+            #[test]
+            fn next_says_where_you_stand() {
+                let env = Env::new();
+                let error = error_of(
+                    env.agent("sess-1", &env.dir("alpha"))
+                        .args(["release", "lse_01ARZ3NDEKTSV4RRFFQ69G5FAV"]),
+                    3,
+                );
+                assert!(
+                    error["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("`clerk leases --mine`"),
+                    "{error}"
+                );
+            }
+        }
+
+        mod on_not_holder {
+            use super::*;
+
+            #[test]
+            fn next_says_where_you_stand() {
+                let env = Env::new();
+                let (a, b) = (env.dir("alpha"), env.dir("beta"));
+                seed(&env, "board", "k1");
+                let grant = json_of(
+                    env.agent("sess-1", &a)
+                        .args(["acquire", "board", "--for", "10m"]),
+                );
+                let lease = grant["lease_id"].as_str().unwrap();
+                let out = env
+                    .agent("sess-2", &b)
+                    .args(["extend", lease, "--for", "5m"])
+                    .output()
+                    .unwrap();
+                let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+                assert_eq!(body["error"]["code"], "not_holder", "{body}");
+                assert!(
+                    body["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .ends_with("to see where you stand."),
+                    "{body}"
+                );
+            }
+        }
+    }
+
+    /// `clerk status <resource>[/<unit>]` (spec 13.4).
+    mod status_target {
+        use super::*;
+
+        /// `board` with units `u1` and `u2`, and `other` with `u1`.
+        fn two_boards(env: &Env) {
+            seed(env, "board", "k1");
+            env.ok(&["unit", "add", "board", "u2", "--key", "k2"]);
+            seed(env, "other", "k3");
+        }
+
+        mod on_a_resource {
+            use super::*;
+
+            #[test]
+            fn shows_only_that_resource() {
+                let env = Env::new();
+                two_boards(&env);
+                let body = env.ok(&["status", "board"]);
+                assert_eq!(strings(&body["resources"], "id"), ["board"]);
+            }
+
+            #[test]
+            fn keeps_all_its_units() {
+                let env = Env::new();
+                two_boards(&env);
+                let body = env.ok(&["status", "board"]);
+                assert_eq!(strings(&body["resources"][0]["units"], "id"), ["u1", "u2"]);
+            }
+
+            #[test]
+            fn an_agent_gets_the_same_narrowing() {
+                let env = Env::new();
+                two_boards(&env);
+                let body = json_of(
+                    env.agent("sess-1", &env.dir("alpha"))
+                        .args(["status", "other"]),
+                );
+                assert_eq!(strings(&body["resources"], "id"), ["other"]);
+            }
+        }
+
+        mod on_a_unit {
+            use super::*;
+
+            #[test]
+            fn shows_only_that_unit_of_that_resource() {
+                let env = Env::new();
+                two_boards(&env);
+                let body = env.ok(&["status", "board/u2"]);
+                assert_eq!(strings(&body["resources"], "id"), ["board"]);
+                assert_eq!(strings(&body["resources"][0]["units"], "id"), ["u2"]);
+            }
+        }
+
+        mod on_an_unknown_target {
+            use super::*;
+
+            #[test]
+            fn an_unknown_resource_is_not_found() {
+                let env = Env::new();
+                two_boards(&env);
+                let error = error_of(env.cmd().args(["status", "nope"]), 3);
+                assert_eq!(error["code"], "not_found", "{error}");
+            }
+
+            #[test]
+            fn an_unknown_unit_is_not_found() {
+                let env = Env::new();
+                two_boards(&env);
+                let error = error_of(env.cmd().args(["status", "board/u9"]), 3);
+                assert_eq!(error["code"], "not_found", "{error}");
+            }
+
+            #[test]
+            fn another_projects_resource_is_not_found_to_an_agent() {
+                let env = Env::new();
+                let (a, b) = two_projects(&env, "a-board", "b-board");
+                let error = error_of(env.agent("sess-b", &b).args(["status", "a-board"]), 3);
+                assert_eq!(error["code"], "not_found", "{error}");
+                json_of(env.agent("sess-a", &a).args(["status", "a-board"]));
+            }
+        }
+
+        mod on_a_malformed_target {
+            use super::*;
+
+            #[test]
+            fn is_a_usage_error() {
+                let env = Env::new();
+                let error = error_of(env.cmd().args(["status", "board/"]), 2);
+                assert_eq!(error["code"], "usage_error", "{error}");
+            }
+        }
+    }
+
+    /// `<resource>/<unit>` where a command takes `<resource> <unit>`.
+    mod resource_unit_forms {
+        use super::*;
+
+        fn two_units(env: &Env) {
+            seed(env, "board", "k1");
+            env.ok(&["unit", "add", "board", "u2", "--key", "k2"]);
+        }
+
+        mod unit_update {
+            use super::*;
+
+            #[test]
+            fn equals_the_two_argument_form() {
+                let env = Env::new();
+                two_units(&env);
+                let slash = env.ok(&["unit", "update", "board/u1", "--description", "Slashed"]);
+                let spaced = env.ok(&["unit", "update", "board", "u2", "--description", "Slashed"]);
+                assert_eq!(slash["unit"]["description"], spaced["unit"]["description"]);
+                assert_eq!(slash["unit"]["id"], "u1");
+            }
+
+            #[test]
+            fn with_settings_changes_that_unit() {
+                let env = Env::new();
+                two_units(&env);
+                let body = env.ok(&["unit", "update", "board/u1", "--key", "k9"]);
+                assert_eq!(body["unit"]["settings"]["identity_key"], "k9", "{body}");
+            }
+        }
+
+        mod unit_add {
+            use super::*;
+
+            #[test]
+            fn adds_the_named_unit() {
+                let env = Env::new();
+                seed(&env, "board", "k1");
+                let body = env.ok(&["unit", "add", "board/u2", "--key", "k2"]);
+                assert_eq!(body["unit"]["id"], "u2", "{body}");
+            }
+        }
+
+        mod unit_retire_and_remove {
+            use super::*;
+
+            #[test]
+            fn retire_takes_the_slash_form() {
+                let env = Env::new();
+                two_units(&env);
+                let body = env.ok(&["unit", "retire", "board/u2"]);
+                assert_eq!(body["retired"]["resource"], "board", "{body}");
+                assert_eq!(body["retired"]["unit"], "u2", "{body}");
+                assert_eq!(body["retired"]["removed"], true, "{body}");
+            }
+
+            #[test]
+            fn remove_takes_the_slash_form() {
+                let env = Env::new();
+                two_units(&env);
+                let body = env.ok(&["unit", "remove", "board/u2"]);
+                assert_eq!(body["removed"]["unit"], "u2", "{body}");
+                let shown = env.ok(&["resource", "show", "board"]);
+                assert_eq!(strings(&shown["units"], "id"), ["u1"]);
+            }
+        }
+
+        mod resource_show {
+            use super::*;
+
+            #[test]
+            fn with_a_unit_shows_that_one_unit() {
+                let env = Env::new();
+                two_units(&env);
+                let body = env.ok(&["resource", "show", "board/u2"]);
+                assert_eq!(body["id"], "board", "{body}");
+                assert_eq!(strings(&body["units"], "id"), ["u2"]);
+            }
+
+            #[test]
+            fn with_an_unknown_unit_is_not_found() {
+                let env = Env::new();
+                two_units(&env);
+                let error = error_of(env.cmd().args(["resource", "show", "board/u9"]), 3);
+                assert_eq!(error["code"], "not_found", "{error}");
+            }
+        }
+
+        mod on_a_missing_or_doubled_unit {
+            use super::*;
+
+            #[test]
+            fn a_bare_resource_is_a_usage_error_naming_the_form() {
+                let env = Env::new();
+                two_units(&env);
+                let error = error_of(env.cmd().args(["unit", "retire", "board"]), 2);
+                assert_eq!(error["code"], "usage_error", "{error}");
+                assert!(
+                    error["message"].as_str().unwrap().contains("board/<unit>"),
+                    "{error}"
+                );
+            }
+
+            #[test]
+            fn a_unit_named_twice_is_a_usage_error() {
+                let env = Env::new();
+                two_units(&env);
+                let error = error_of(env.cmd().args(["unit", "retire", "board/u1", "u1"]), 2);
+                assert_eq!(error["code"], "usage_error", "{error}");
+            }
+        }
+    }
+
+    /// `acquire` and `run` without `--for`: config `default_duration`.
+    mod acquire_without_for {
+        use super::*;
+
+        const HOUR_MS: i64 = 3_600_000;
+
+        fn set_default_duration(env: &Env, secs: u64) {
+            let paths = env.paths();
+            fs::create_dir_all(paths.config.parent().unwrap()).unwrap();
+            fs::write(&paths.config, format!("default_duration = {secs}\n")).unwrap();
+        }
+
+        fn now_ms() -> i64 {
+            i64::try_from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis(),
+            )
+            .unwrap()
+        }
+
+        #[test]
+        fn grants_for_the_default_hour() {
+            let env = Env::new();
+            seed(&env, "board", "k1");
+            let body = env.ok(&["acquire", "board"]);
+            assert_eq!(body["outcome"], "granted", "{body}");
+            let left = body["ends_at"].as_i64().unwrap() - now_ms();
+            assert!(
+                (HOUR_MS - 60_000..=HOUR_MS).contains(&left),
+                "{left}: {body}"
+            );
+        }
+
+        #[test]
+        fn the_grant_says_the_duration_was_the_default() {
+            let env = Env::new();
+            seed(&env, "board", "k1");
+            let body = env.ok(&["acquire", "board"]);
+            assert_eq!(body["duration"], "1h (default)", "{body}");
+        }
+
+        #[test]
+        fn an_agents_markdown_grant_says_so_too() {
+            let env = Env::new();
+            let dir = env.dir("alpha");
+            seed(&env, "board", "k1");
+            let out = env
+                .agent_md("sess-1", &dir)
+                .args(["acquire", "board"])
+                .output()
+                .unwrap();
+            let shown = String::from_utf8_lossy(&out.stdout);
+            assert!(shown.contains("- duration: 1h (default)"), "{shown}");
+        }
+
+        #[test]
+        fn an_explicit_for_says_nothing_of_a_default() {
+            let env = Env::new();
+            seed(&env, "board", "k1");
+            let body = env.ok(&["acquire", "board", "--for", "10m"]);
+            assert!(body.get("duration").is_none(), "{body}");
+        }
+
+        #[test]
+        fn the_config_sets_the_default() {
+            let env = Env::new();
+            seed(&env, "board", "k1");
+            set_default_duration(&env, 5400);
+            let body = env.ok(&["acquire", "board"]);
+            assert_eq!(body["duration"], "90m (default)", "{body}");
+            let left = body["ends_at"].as_i64().unwrap() - now_ms();
+            assert!(
+                (5_400_000 - 60_000..=5_400_000).contains(&left),
+                "{left}: {body}"
+            );
+        }
+
+        #[test]
+        fn an_agent_run_without_for_holds_for_the_default() {
+            let env = Env::new();
+            let dir = env.dir("alpha");
+            seed(&env, "board", "k1");
+            let out = env
+                .agent("sess-1", &dir)
+                .args(["run", "board", "--", "true"])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            let shown = String::from_utf8_lossy(&out.stdout);
+            assert!(shown.contains("\"duration\":\"1h (default)\""), "{shown}");
+        }
+
+        #[test]
+        fn a_person_without_for_gets_the_default_too() {
+            let env = Env::new();
+            seed(&env, "board", "k1");
+            let shown = env.tty(r#""$CLERK" acquire board < /dev/null"#);
+            assert!(shown.contains("1h (default)"), "{shown}");
+        }
+    }
 }
 
 /// Wait up to `limit` for `child`; kill it when it overruns.

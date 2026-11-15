@@ -84,14 +84,15 @@ impl PriorityArg {
 /// What every lease request states.
 #[derive(Args)]
 pub struct LeaseFlags {
-    /// How long you expect to use it: <n>s|m|h|d, up to 30 days.
+    /// How long you expect to use it: <n>s|m|h|d, up to 30 days. Default:
+    /// `default_duration` in the config, 1h.
     #[arg(
         long = "for",
         value_name = "DURATION",
         value_parser = parse_duration,
         allow_hyphen_values = true
     )]
-    duration: Duration,
+    duration: Option<Duration>,
     /// Open the lease to interruption by more urgent requests (agent
     /// sessions only).
     #[arg(long)]
@@ -206,8 +207,10 @@ pub async fn acquire(ctx: &Ctx, args: AcquireArgs) -> anyhow::Result<()> {
         .into());
     }
     interruptible_needs_session(&args.lease, &caller)?;
+    let (duration, default_label) = lease_duration(ctx, &args.lease)?;
     let mut body = request_args(
         &target,
+        duration,
         &args.lease,
         "held from the command line".to_owned(),
         &caller,
@@ -221,7 +224,10 @@ pub async fn acquire(ctx: &Ctx, args: AcquireArgs) -> anyhow::Result<()> {
     if interactive {
         let _raw = RawMode::enable()?;
         let screen = Screen::new(ctx.out.mode());
-        let outcome = client.call("acquire", &caller, body).await?;
+        let outcome = with_duration(
+            client.call("acquire", &caller, body).await?,
+            default_label.as_ref(),
+        );
         screen.say(&outcome, &outcome_text(&outcome, &args.target));
         let phase = if outcome["outcome"] == "queued" {
             screen.hint("Ctrl+C cancels.");
@@ -236,7 +242,10 @@ pub async fn acquire(ctx: &Ctx, args: AcquireArgs) -> anyhow::Result<()> {
         };
         return live::run(&client, &caller, &screen, phase).await;
     }
-    let outcome = client.call("acquire", &caller, body).await?;
+    let outcome = with_duration(
+        client.call("acquire", &caller, body).await?,
+        default_label.as_ref(),
+    );
     if outcome["outcome"] != "queued" {
         // Granted at once to `--wait`'s process holder: hand the lease to
         // a user holder before this process exits, or liveness ends it.
@@ -255,7 +264,10 @@ pub async fn acquire(ctx: &Ctx, args: AcquireArgs) -> anyhow::Result<()> {
     let request = id(&outcome, "request_id")?;
     note(|| outcome_text(&outcome, &args.target));
     let lease = await_offer(ctx, &client, &caller, &request).await?;
-    let lease = detach_from_process(&client, &caller, lease).await?;
+    let lease = with_duration(
+        detach_from_process(&client, &caller, lease).await?,
+        default_label.as_ref(),
+    );
     ctx.out.emit(&View::new(lease, granted_text))
 }
 
@@ -452,10 +464,14 @@ pub async fn run(ctx: &Ctx, args: RunArgs) -> anyhow::Result<()> {
     caller::require_host(&caller)?;
     interruptible_needs_session(&args.lease, &caller)?;
     let purpose = purpose_of(&args.command);
-    let body = request_args(&target, &args.lease, purpose, &caller);
+    let (duration, default_label) = lease_duration(ctx, &args.lease)?;
+    let body = request_args(&target, duration, &args.lease, purpose, &caller);
     let client = ctx.client().await?;
     let agent = caller::is_agent(&caller);
-    let outcome = client.call("acquire", &caller, body).await?;
+    let outcome = with_duration(
+        client.call("acquire", &caller, body).await?,
+        default_label.as_ref(),
+    );
     let lease = match outcome["outcome"].as_str() {
         Some("granted") => outcome,
         Some("queued") if agent => {
@@ -470,11 +486,17 @@ pub async fn run(ctx: &Ctx, args: RunArgs) -> anyhow::Result<()> {
             if !args.wait {
                 return Err(Exit(EXIT_QUEUED).into());
             }
-            await_offer(ctx, &client, &caller, &request).await?
+            with_duration(
+                await_offer(ctx, &client, &caller, &request).await?,
+                default_label.as_ref(),
+            )
         }
         Some("queued") => {
             note(|| outcome_text(&outcome, &args.target));
-            await_offer(ctx, &client, &caller, &id(&outcome, "request_id")?).await?
+            with_duration(
+                await_offer(ctx, &client, &caller, &id(&outcome, "request_id")?).await?,
+                default_label.as_ref(),
+            )
         }
         _ => anyhow::bail!("the daemon answered the acquire with {outcome}"),
     };
@@ -1313,6 +1335,41 @@ fn interruptible_needs_session(flags: &LeaseFlags, caller: &Caller) -> Result<()
     Ok(())
 }
 
+/// How long to ask for: `--for`, or the config's `default_duration`. The
+/// second value is the label the answer carries when the default was used
+/// (`1h (default)`).
+///
+/// # Errors
+/// [`leclerk::config::ConfigError`] when the config file is unusable.
+fn lease_duration(ctx: &Ctx, flags: &LeaseFlags) -> anyhow::Result<(Duration, Option<String>)> {
+    if let Some(duration) = flags.duration {
+        return Ok((duration, None));
+    }
+    let secs = Config::load(&ctx.paths)?.default_duration;
+    Ok((
+        Duration::from_secs(secs),
+        Some(format!("{} (default)", exact_span(secs))),
+    ))
+}
+
+/// `secs` in the largest unit that divides it: `1h`, `90m`, `45s`.
+fn exact_span(secs: u64) -> String {
+    for (unit, per) in [('d', 86_400), ('h', 3600), ('m', 60)] {
+        if secs.is_multiple_of(per) {
+            return format!("{}{unit}", secs / per);
+        }
+    }
+    format!("{secs}s")
+}
+
+/// `answer` with the `duration` it was asked for when that was the default.
+fn with_duration(mut answer: Value, label: Option<&String>) -> Value {
+    if let (Some(label), Some(m)) = (label, answer.as_object_mut()) {
+        m.insert("duration".to_owned(), json!(label));
+    }
+    answer
+}
+
 /// `{"resource": r}` or `{"resource": r, "unit": u}` from `r` or `r/u`.
 fn target_arg(target: &str) -> Result<Value, UsageError> {
     match target.split_once('/') {
@@ -1327,10 +1384,16 @@ fn target_arg(target: &str) -> Result<Value, UsageError> {
 }
 
 /// The `acquire` arguments; the override reason is the caller's.
-fn request_args(target: &Value, flags: &LeaseFlags, purpose: String, caller: &Caller) -> Value {
+fn request_args(
+    target: &Value,
+    duration: Duration,
+    flags: &LeaseFlags,
+    purpose: String,
+    caller: &Caller,
+) -> Value {
     json!({
         "target": target,
-        "duration_ms": millis(flags.duration),
+        "duration_ms": millis(duration),
         "interruptible": flags.interruptible,
         "priority": flags.priority.as_str(),
         "purpose": flags.purpose.clone().unwrap_or(purpose),
@@ -1527,6 +1590,9 @@ pub fn granted_text(v: &Value) -> String {
             render::clock(at),
             render::when(at, SystemClock.now_ms())
         );
+    }
+    if let Some(duration) = v["duration"].as_str() {
+        let _ = write!(t, " for {duration}");
     }
     let _ = write!(t, "{SEP}{}\n{}", text(&v["lease_id"]), brief_text(v));
     t

@@ -60,6 +60,15 @@ fn view_of(caller: &Caller) -> &'static str {
     }
 }
 
+/// The daemon's `not_found` for a unit, with its details.
+fn unit_not_found(resource: &str, unit: &str) -> ApiError {
+    ApiError {
+        code: "not_found".to_owned(),
+        message: "no such resource or unit".to_owned(),
+        details: Some(json!({"kind": "unit", "id": format!("{resource}/{unit}")})),
+    }
+}
+
 /// The daemon's `not_found` for a resource, with its details.
 fn resource_not_found(id: &str) -> ApiError {
     ApiError {
@@ -69,14 +78,62 @@ fn resource_not_found(id: &str) -> ApiError {
     }
 }
 
-pub async fn status(ctx: &Ctx) -> anyhow::Result<()> {
+pub async fn status(ctx: &Ctx, target: Option<&str>) -> anyhow::Result<()> {
+    let target = target.map(split_target).transpose()?;
     let caller = ctx.caller(CallerKind::Interactive)?;
-    let result = ctx
+    let mut result = ctx
         .client()
         .await?
         .call("status", &caller, json!({ "view": view_of(&caller) }))
         .await?;
+    if let Some((resource, unit)) = target {
+        narrow_status(&mut result, resource, unit)?;
+    }
     ctx.out.emit(&View::new(result, status_text))
+}
+
+/// `<resource>` or `<resource>/<unit>` as its two parts.
+///
+/// # Errors
+/// [`UsageError`] for an empty part or more than one slash.
+fn split_target(target: &str) -> Result<(&str, Option<&str>), UsageError> {
+    let (resource, unit) = match target.split_once('/') {
+        Some((r, u)) => (r, Some(u)),
+        None => (target, None),
+    };
+    if resource.is_empty() || unit.is_some_and(|u| u.is_empty() || u.contains('/')) {
+        return Err(UsageError(format!(
+            "{target:?} is not a target: use <resource> or <resource>/<unit>"
+        )));
+    }
+    Ok((resource, unit))
+}
+
+/// Keep of the `status` answer only `resource`, and only its `unit` when
+/// one is named (the queue stays whole).
+///
+/// # Errors
+/// `not_found` when the caller sees no such resource or unit.
+fn narrow_status(result: &mut Value, resource: &str, unit: Option<&str>) -> Result<(), ApiError> {
+    let resources = result["resources"].as_array_mut();
+    let kept = resources.and_then(|all| {
+        all.retain(|r| r["id"] == resource);
+        all.first_mut()
+    });
+    let Some(kept) = kept else {
+        return Err(resource_not_found(resource));
+    };
+    if let Some(unit) = unit {
+        let units = kept["units"].as_array_mut();
+        let found = units.is_some_and(|all| {
+            all.retain(|u| u["id"] == unit);
+            !all.is_empty()
+        });
+        if !found {
+            return Err(unit_not_found(resource, unit));
+        }
+    }
+    Ok(())
 }
 
 pub async fn resources(ctx: &Ctx, tags: Vec<String>) -> anyhow::Result<()> {
@@ -102,14 +159,25 @@ pub async fn resources(ctx: &Ctx, tags: Vec<String>) -> anyhow::Result<()> {
 }
 
 pub async fn show(ctx: &Ctx, id: &str, scope: &ScopeFlag) -> anyhow::Result<()> {
+    let (id, unit) = split_target(id)?;
     let caller = ctx.caller(CallerKind::Interactive)?;
     let mut args = json!({ "id": id });
     scope.put(&mut args);
-    let result = ctx
+    let mut result = ctx
         .client()
         .await?
         .call("get_resource", &caller, args)
         .await?;
+    if let Some(unit) = unit {
+        // `<resource>/<unit>`: the resource with only that unit.
+        let found = result["units"].as_array_mut().is_some_and(|all| {
+            all.retain(|u| u["id"] == unit);
+            !all.is_empty()
+        });
+        if !found {
+            return Err(unit_not_found(id, unit).into());
+        }
+    }
     ctx.out.emit(&View::new(result, resource_text))
 }
 

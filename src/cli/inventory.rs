@@ -10,7 +10,9 @@ use std::path::PathBuf;
 use clap::{Args, Subcommand, ValueEnum};
 use leclerk::admin::ScopeSpec;
 use leclerk::client::ApiError;
-use leclerk::model::{BuiltinCheck, Check, HealthSpec, ResourceType, Scope, ServiceMode};
+use leclerk::model::{
+    BuiltinCheck, Check, HealthSpec, ResourceId, ResourceType, Scope, ServiceMode, UnitId,
+};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
 
@@ -35,9 +37,10 @@ pub enum ResourceAction {
     },
     /// List resources, optionally only those carrying every given tag.
     List(views::TagFilter),
-    /// One resource with its units and its raw usage template.
+    /// One resource with its units and its raw usage template; with
+    /// `<resource>/<unit>`, only that unit.
     Show {
-        /// The resource id.
+        /// The resource id, or `<resource>/<unit>`.
         id: String,
         #[command(flatten)]
         scope: ScopeFlag,
@@ -243,20 +246,20 @@ pub struct UpdateArgs {
 
 #[derive(Args)]
 pub struct UnitRef {
-    /// The resource id.
+    /// The resource id, or `<resource>/<unit>`.
     resource: String,
-    /// The unit id.
-    unit: String,
+    /// The unit id (omit it after `<resource>/<unit>`).
+    unit: Option<String>,
     #[command(flatten)]
     scope: ScopeFlag,
 }
 
 #[derive(Args)]
 pub struct UnitArgs {
-    /// The resource id.
+    /// The resource id, or `<resource>/<unit>`.
     resource: String,
-    /// The unit id.
-    unit: String,
+    /// The unit id (omit it after `<resource>/<unit>`).
+    unit: Option<String>,
     #[command(flatten)]
     scope: ScopeFlag,
     /// Device: the node's path.
@@ -377,6 +380,39 @@ fn put_text(
         a.insert("usage".into(), json!(u));
     }
     Ok(())
+}
+
+/// The resource and unit a unit command names: `<resource> <unit>` or
+/// `<resource>/<unit>`.
+///
+/// # Errors
+/// [`UsageError`] when the unit is missing, named twice, or an id is
+/// malformed.
+pub fn unit_ref(resource: &str, unit: Option<&str>) -> Result<(ResourceId, UnitId), UsageError> {
+    let (resource, unit) = match (resource.split_once('/'), unit) {
+        (Some((r, u)), None) => (r, u),
+        (None, Some(u)) => (resource, u),
+        (None, None) => {
+            return Err(UsageError(format!(
+                "Name the unit: `{resource}/<unit>` or `{resource} <unit>`. `clerk resource show \
+                 {resource}` lists its units."
+            )));
+        }
+        (Some(_), Some(_)) => {
+            return Err(UsageError(format!(
+                "Name the unit once: `{resource}`, or the resource and the unit as two words."
+            )));
+        }
+    };
+    let bad = |e: leclerk::model::IdError| {
+        UsageError(format!(
+            "{e}. Name the unit as <resource>/<unit>, each a lowercase id."
+        ))
+    };
+    Ok((
+        ResourceId::parse(resource).map_err(bad)?,
+        UnitId::parse(unit).map_err(bad)?,
+    ))
 }
 
 pub async fn resource(ctx: &Ctx, action: ResourceAction) -> anyhow::Result<()> {
@@ -657,16 +693,17 @@ impl UnitFields {
 
 async fn add_unit(ctx: &Ctx, args: UnitArgs) -> anyhow::Result<()> {
     let doc: UnitDoc = input::load(&InputSpec::parse(args.file.as_deref()))?.unwrap_or_default();
+    let (resource, unit) = unit_ref(&args.resource, args.unit.as_deref())?;
     let fields = UnitFields::merge(&args, doc)?;
     let settings = fields.new_settings()?;
     let caller = ctx.caller(CallerKind::Interactive)?;
-    let mut a = json!({"resource": args.resource, "id": args.unit, "settings": settings});
+    let mut a = json!({"resource": resource, "id": unit, "settings": settings});
     args.scope.put(&mut a);
     if let Some(description) = &fields.description {
         a["description"] = json!(description);
     }
     let result = ctx.client().await?.call("add_unit", &caller, a).await?;
-    let name = format!("{}/{}", args.resource, args.unit);
+    let name = format!("{resource}/{unit}");
     ctx.out.emit(&View::new(result, move |v| {
         let mut text = format!(
             "Added unit {name}: {}.",
@@ -679,26 +716,27 @@ async fn add_unit(ctx: &Ctx, args: UnitArgs) -> anyhow::Result<()> {
 
 async fn update_unit(ctx: &Ctx, args: UnitArgs) -> anyhow::Result<()> {
     let doc: UnitDoc = input::load(&InputSpec::parse(args.file.as_deref()))?.unwrap_or_default();
+    let (resource, unit) = unit_ref(&args.resource, args.unit.as_deref())?;
     let fields = UnitFields::merge(&args, doc)?;
     let kind = fields.kind()?;
     let caller = ctx.caller(CallerKind::Interactive)?;
     let client = ctx.client().await?;
-    let mut a = json!({"resource": args.resource, "unit": args.unit});
+    let mut a = json!({"resource": resource, "unit": unit});
     args.scope.put(&mut a);
     if let Some(kind) = kind {
         // The daemon replaces settings whole: start from the current ones.
-        let mut get = json!({ "id": args.resource });
+        let mut get = json!({ "id": resource });
         args.scope.put(&mut get);
-        let resource = client.call("get_resource", &caller, get).await?;
-        let current = resource["units"]
+        let found = client.call("get_resource", &caller, get).await?;
+        let current = found["units"]
             .as_array()
-            .and_then(|units| units.iter().find(|u| u["id"] == args.unit.as_str()))
+            .and_then(|units| units.iter().find(|u| u["id"] == unit.as_str()))
             .map(|u| u["settings"].clone())
             .ok_or_else(|| ApiError {
                 code: "not_found".to_owned(),
                 message: format!(
-                    "No unit {}/{} is visible to you; check `clerk resource show {}`.",
-                    args.resource, args.unit, args.resource
+                    "No unit {resource}/{unit} is visible to you; check `clerk resource show \
+                     {resource}`."
                 ),
                 details: None,
             })?;
@@ -707,9 +745,7 @@ async fn update_unit(ctx: &Ctx, args: UnitArgs) -> anyhow::Result<()> {
         };
         if settings.get("type") != Some(&json!(kind)) {
             return Err(UsageError(format!(
-                "Unit {}/{} is a {} unit; those settings do not apply to it.",
-                args.resource,
-                args.unit,
+                "Unit {resource}/{unit} is a {} unit; those settings do not apply to it.",
                 views::text(settings.get("type").unwrap_or(&Value::Null))
             ))
             .into());
@@ -721,7 +757,7 @@ async fn update_unit(ctx: &Ctx, args: UnitArgs) -> anyhow::Result<()> {
         a["description"] = json!(description);
     }
     let result = client.call("update_unit", &caller, a).await?;
-    let name = format!("{}/{}", args.resource, args.unit);
+    let name = format!("{resource}/{unit}");
     ctx.out.emit(&View::new(result, move |v| {
         let mut text = format!(
             "Updated unit {name}: {}.",
@@ -733,8 +769,9 @@ async fn update_unit(ctx: &Ctx, args: UnitArgs) -> anyhow::Result<()> {
 }
 
 async fn remove_unit(ctx: &Ctx, r: UnitRef, method: &'static str) -> anyhow::Result<()> {
+    let (resource, unit) = unit_ref(&r.resource, r.unit.as_deref())?;
     let caller = ctx.caller(CallerKind::Interactive)?;
-    let mut a = json!({"resource": r.resource, "unit": r.unit});
+    let mut a = json!({"resource": resource, "unit": unit});
     r.scope.put(&mut a);
     let client = ctx.client().await?;
     client.call(method, &caller, a).await?;
@@ -743,15 +780,15 @@ async fn remove_unit(ctx: &Ctx, r: UnitRef, method: &'static str) -> anyhow::Res
     } else {
         "removed"
     };
-    let mut value = json!({ done: {"resource": r.resource, "unit": r.unit} });
+    let mut value = json!({ done: {"resource": resource, "unit": unit} });
     if done == "retired" {
         // A unit in use stays, flagged, until its lease ends.
-        let mut get = json!({ "id": r.resource });
+        let mut get = json!({ "id": resource });
         r.scope.put(&mut get);
-        let resource = client.call("get_resource", &caller, get).await?;
-        let stays = resource["units"]
+        let found = client.call("get_resource", &caller, get).await?;
+        let stays = found["units"]
             .as_array()
-            .is_some_and(|units| units.iter().any(|u| u["id"] == r.unit.as_str()));
+            .is_some_and(|units| units.iter().any(|u| u["id"] == unit.as_str()));
         value[done]["removed"] = json!(!stays);
     }
     ctx.out.emit(&View::new(value, move |v| {
