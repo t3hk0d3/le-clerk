@@ -1871,6 +1871,46 @@ mod units {
             }
         }
 
+        /// Final review: a decline used to drop the note without a word.
+        mod on_declining_an_offer_with_a_note {
+            use super::*;
+
+            /// `s2` is offered `board/u1` after `s1` ends its lease.
+            fn offered(f: &mut Fixture) -> LeaseId {
+                let lease = held(f);
+                f.queue(&agent("s2"), req("board", MIN, Priority::Normal, "next"));
+                release_noted(f, &agent("s1"), &lease, Some("v0.6.0")).unwrap();
+                f.confirm(&agent("s1"), &lease, Confirm::Clean).unwrap();
+                f.offered_lease(&agent("s2").holder)
+            }
+
+            #[test]
+            fn is_refused_with_bad_state_saying_why() {
+                let mut f = fixture();
+                let offer = offered(&mut f);
+                let err =
+                    release_noted(&mut f, &agent("s2"), &offer, Some("never used")).unwrap_err();
+                assert_eq!(err.code(), "bad_state");
+                assert!(err.to_string().contains("without a note"), "{err}");
+            }
+
+            #[test]
+            fn the_offer_stands() {
+                let mut f = fixture();
+                let offer = offered(&mut f);
+                release_noted(&mut f, &agent("s2"), &offer, Some("never used")).unwrap_err();
+                assert_eq!(f.state(&offer), "offered");
+            }
+
+            #[test]
+            fn the_note_is_unchanged() {
+                let mut f = fixture();
+                let offer = offered(&mut f);
+                release_noted(&mut f, &agent("s2"), &offer, Some("never used")).unwrap_err();
+                assert_eq!(note_of(&mut f).unwrap().text, "v0.6.0");
+            }
+        }
+
         mod on_confirm_clean_with_a_note {
             use super::*;
 

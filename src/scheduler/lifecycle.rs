@@ -638,12 +638,14 @@ impl Scheduler {
     /// lease. (`extend` on such a lease returns `BadState`.)
     ///
     /// Releasing an offered lease declines the offer: it ends as
-    /// `Unclaimed` at once and the unit goes to the next in line.
+    /// `Unclaimed` at once and the unit goes to the next in line. A
+    /// decline leaves no note: one given is refused.
     ///
     /// # Errors
     /// [`SchedulerError::NotFound`]; [`SchedulerError::NotYours`] for
     /// another holder's lease; [`SchedulerError::BadState`] unless held,
-    /// paused or offered.
+    /// paused or offered; [`SchedulerError::NoteOnDecline`] for a note on
+    /// an offered lease.
     pub fn release(
         &self,
         tx: &Tx,
@@ -657,6 +659,9 @@ impl Scheduler {
         }
         let lease = Self::lease_to_release(tx, who, id)?;
         if lease.state == LeaseState::Offered {
+            if note.is_some() {
+                return Err(SchedulerError::NoteOnDecline);
+            }
             return self.decline_offer(tx, who, &lease);
         }
         if lease.state == LeaseState::Paused {

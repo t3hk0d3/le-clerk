@@ -9204,6 +9204,42 @@ mod cli {
                 assert_eq!(unit_of(&shown)["unit_note"]["text"], "wiped", "{shown}");
             }
 
+            /// Final review: a decline used to drop the note without a word.
+            #[test]
+            fn a_note_on_declining_an_offer_is_refused_saying_why() {
+                let env = Env::new();
+                board(&env);
+                let dir = env.dir("alpha");
+                let lease = lease_of(&json_of(
+                    env.agent("s1", &dir)
+                        .args(["acquire", "board", "--for", "10m"]),
+                ));
+                let out = env
+                    .agent("s2", &dir)
+                    .env(CLAUDE_PID, env.own_host("s2", &dir).to_string())
+                    .args(["acquire", "board", "--for", "10m"])
+                    .output()
+                    .unwrap();
+                assert_eq!(out.status.code(), Some(6), "{out:?}");
+                json_of(env.agent("s1", &dir).args(["release", &lease]));
+                let s2 = |args: &[&str]| {
+                    env.agent("s2", &dir)
+                        .env(CLAUDE_PID, env.own_host("s2", &dir).to_string())
+                        .args(args)
+                        .output()
+                        .unwrap()
+                };
+                let mine: Value =
+                    serde_json::from_slice(&s2(&["leases", "--mine"]).stdout).unwrap();
+                assert_eq!(mine["leases"][0]["state"], "offered", "{mine}");
+                let offer = mine["leases"][0]["lease_id"].as_str().unwrap().to_owned();
+                let out = s2(&["release", &offer, "--note", "never used"]);
+                let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+                assert_eq!(body["error"]["code"], "bad_state", "{body}");
+                let message = body["error"]["message"].as_str().unwrap();
+                assert!(message.contains("without a note"), "{body}");
+            }
+
             #[test]
             fn a_too_long_release_note_keeps_the_lease() {
                 let env = Env::new();

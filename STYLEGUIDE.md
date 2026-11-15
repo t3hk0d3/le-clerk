@@ -40,6 +40,8 @@ The single styleguide for this project. Every task and plan follows it.
     state that does not allow handing it to a process.
   - `SchedulerError::ProcessHeld` is `bad_state`: a process-held lease is
     in a state that does not allow making it interruptible.
+  - `SchedulerError::NoteOnDecline` is `bad_state`: an offered lease is in
+    a state that does not allow leaving a note.
   A new exception goes in this list.
 
 ## Time

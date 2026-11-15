@@ -101,7 +101,8 @@ s), and the grant says "1h (default)". Declare an honest duration anyway.
 - **`--note`** (on `release` and `confirm … clean`, or `clerk unit note`) records the state you
   leave the unit in, for the next holder: up to 500 characters, with its
   writer and time; an empty text clears it. Only the unit's holder or the
-  user may set it. It shows in grants, `resource show`, `status`,
+  user may set it; declining an offer (`release` of an offered lease) takes
+  none (`bad_state`). It shows in grants, `resource show`, `status`,
   `leases --mine` and `history`.
 - **`hand` and `--held-by`** give a lease to a running process (a bench or
   container, by its host pid; for a container

@@ -560,6 +560,12 @@ pub enum SchedulerError {
          interruptible"
     )]
     ProcessHeld,
+    /// A note left with an offer declined, which was never the holder's.
+    #[error(
+        "an offered lease is declined, not released, and leaves no note: the unit was never \
+         yours; release it without a note"
+    )]
+    NoteOnDecline,
     /// A note is too long.
     #[error(transparent)]
     Text(#[from] TextError),
@@ -583,7 +589,8 @@ impl ErrorCode for SchedulerError {
             SchedulerError::BorrowerNotOverrun { .. } => "borrower_not_overrun",
             SchedulerError::BadState { .. }
             | SchedulerError::Borrowed
-            | SchedulerError::ProcessHeld => "bad_state",
+            | SchedulerError::ProcessHeld
+            | SchedulerError::NoteOnDecline => "bad_state",
             SchedulerError::InvalidPid { .. } => "invalid_pid",
             SchedulerError::Text(e) => e.code(),
             SchedulerError::Store(e) => e.code(),
