@@ -62,6 +62,7 @@ fn req(resource: &str, duration: Duration, priority: Priority, purpose: &str) ->
         purpose: purpose.into(),
         override_reason: None,
         skip_checks: false,
+        held_by: None,
     }
 }
 
@@ -2060,6 +2061,777 @@ mod units {
             let unit = &status.resources[0].units[0];
             assert_eq!(unit.unit_note.as_ref().unwrap().text, "left on a bench");
             assert_eq!(unit.unit_note.as_ref().unwrap().by, "user");
+        }
+    }
+}
+
+/// Spec §13.1: a lease can follow a bench process.
+mod process_held {
+    use std::process::{Child, Command};
+
+    use leclerk::error::ErrorCode;
+    use leclerk::model::Host;
+    use leclerk::scheduler::{BlockedBy, Handed, HeldProcess, liveness};
+
+    use super::*;
+
+    const PROJECT: &str = "/work/alpha/.git";
+
+    fn agent_in(session: &str, project_path: &str) -> Caller {
+        Caller {
+            holder: HolderRef::AgentSession {
+                session_id: session.into(),
+            },
+            project: Some(project(project_path)),
+            override_reason: None,
+        }
+    }
+
+    /// The handing session, `s1` of the project.
+    fn s1() -> Caller {
+        agent_in("s1", PROJECT)
+    }
+
+    /// A real `sleep 1000` standing for a bench; killed and reaped on drop.
+    struct Bench(Child);
+
+    impl Bench {
+        fn spawn() -> Self {
+            Self(Command::new("sleep").arg("1000").spawn().expect("spawn"))
+        }
+
+        fn pid(&self) -> u32 {
+            self.0.id()
+        }
+
+        fn holder(&self) -> HolderRef {
+            HolderRef::CliProcess {
+                pid: self.pid(),
+                start_time: liveness::start_time(self.pid()).unwrap(),
+                boot_id: liveness::boot_id(),
+            }
+        }
+    }
+
+    impl Drop for Bench {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    impl Fixture {
+        fn hand(
+            &mut self,
+            who: &Caller,
+            lease: &LeaseId,
+            pid: u32,
+        ) -> Result<Handed, SchedulerError> {
+            self.store.tx(|tx| self.sched.hand(tx, who, lease, pid))
+        }
+
+        fn holder_of(&mut self, lease: &LeaseId) -> HolderRef {
+            serde_json::from_str(&self.column::<String>(lease, "holder")).unwrap()
+        }
+
+        fn handed_by(&mut self, lease: &LeaseId) -> Option<HolderRef> {
+            self.column::<Option<String>>(lease, "handed_by")
+                .map(|h| serde_json::from_str(&h).unwrap())
+        }
+
+        /// Record this test process as `session`'s running host.
+        fn host_alive(&mut self, session: &str) {
+            let pid = std::process::id();
+            let host = Host {
+                pid,
+                start_time: liveness::start_time(pid).unwrap(),
+                boot_id: liveness::boot_id(),
+            };
+            self.with_tx(|tx| leclerk::store::sessions::add_host(tx, session, &host, T0).unwrap());
+        }
+
+        fn dispatch(&mut self) {
+            self.store.tx(|tx| self.sched.dispatch(tx)).unwrap();
+        }
+
+        fn note(&mut self, who: &Caller, text: &str) -> Result<(), SchedulerError> {
+            self.store
+                .tx(|tx| {
+                    self.sched
+                        .note_unit(tx, who, &rid("board"), &uid("u1"), text)
+                })
+                .map(drop)
+        }
+    }
+
+    /// `who` holds `board/u1` for 10 minutes for "soak".
+    fn held_by(f: &mut Fixture, who: &Caller, interruptible: bool) -> LeaseId {
+        f.seed("board", &["u1"]);
+        let mut r = req("board", 10 * MIN, Priority::Normal, "soak");
+        r.interruptible = interruptible;
+        f.grant(who, r).lease_id
+    }
+
+    /// `s1` holds `board/u1` and hands it to a bench.
+    fn handed(f: &mut Fixture) -> (LeaseId, Bench) {
+        let lease = held_by(f, &s1(), false);
+        let bench = Bench::spawn();
+        f.hand(&s1(), &lease, bench.pid()).unwrap();
+        (lease, bench)
+    }
+
+    mod hand {
+        use super::*;
+
+        mod on_a_live_lease_of_the_caller_and_a_running_pid {
+            use super::*;
+
+            #[test]
+            fn the_holder_becomes_the_process_of_that_pid() {
+                let mut f = fixture();
+                let (lease, bench) = handed(&mut f);
+                assert_eq!(f.holder_of(&lease), bench.holder());
+            }
+
+            #[test]
+            fn handed_by_records_the_caller() {
+                let mut f = fixture();
+                let (lease, _bench) = handed(&mut f);
+                assert_eq!(f.handed_by(&lease), Some(s1().holder));
+            }
+
+            #[test]
+            fn audits_lease_handed() {
+                let mut f = fixture();
+                let (lease, bench) = handed(&mut f);
+                let entries = f.audit("lease_handed");
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].detail["lease"], lease.as_str());
+                assert_eq!(entries[0].detail["to"]["pid"], bench.pid());
+            }
+
+            #[test]
+            fn the_answer_says_the_lease_was_not_interruptible() {
+                let mut f = fixture();
+                let lease = held_by(&mut f, &s1(), false);
+                let bench = Bench::spawn();
+                let handed = f.hand(&s1(), &lease, bench.pid()).unwrap();
+                assert!(!handed.interruptible_turned_off);
+                assert_eq!(handed.lease.holder, bench.holder());
+            }
+        }
+
+        mod on_an_interruptible_lease {
+            use super::*;
+
+            #[test]
+            fn it_becomes_not_interruptible() {
+                let mut f = fixture();
+                let lease = held_by(&mut f, &s1(), true);
+                let bench = Bench::spawn();
+                f.hand(&s1(), &lease, bench.pid()).unwrap();
+                assert!(!f.column::<bool>(&lease, "interruptible"));
+            }
+
+            #[test]
+            fn the_answer_says_so() {
+                let mut f = fixture();
+                let lease = held_by(&mut f, &s1(), true);
+                let bench = Bench::spawn();
+                let handed = f.hand(&s1(), &lease, bench.pid()).unwrap();
+                assert!(handed.interruptible_turned_off);
+                assert!(!handed.lease.interruptible);
+            }
+        }
+
+        mod on_a_pid_that_is_not_running {
+            use super::*;
+
+            #[test]
+            fn refuses_with_invalid_pid() {
+                let mut f = fixture();
+                let lease = held_by(&mut f, &s1(), false);
+                // Above the kernel's pid_max ceiling (2^22), so never in use.
+                let e = f.hand(&s1(), &lease, u32::MAX - 1).unwrap_err();
+                assert_eq!(e.code(), "invalid_pid");
+            }
+
+            #[test]
+            fn leaves_the_lease_with_its_holder() {
+                let mut f = fixture();
+                let lease = held_by(&mut f, &s1(), false);
+                let mut bench = Bench::spawn();
+                let pid = bench.pid();
+                bench.0.kill().unwrap();
+                bench.0.wait().unwrap();
+                f.hand(&s1(), &lease, pid).unwrap_err();
+                assert_eq!(f.holder_of(&lease), s1().holder);
+                assert_eq!(f.handed_by(&lease), None);
+            }
+        }
+
+        mod on_pid_1 {
+            use super::*;
+
+            #[test]
+            fn refuses_with_invalid_pid() {
+                let mut f = fixture();
+                let lease = held_by(&mut f, &s1(), false);
+                let e = f.hand(&s1(), &lease, 1).unwrap_err();
+                assert_eq!(e.code(), "invalid_pid");
+            }
+        }
+
+        mod on_the_daemons_pid {
+            use super::*;
+
+            #[test]
+            fn refuses_with_invalid_pid() {
+                let mut f = fixture();
+                let lease = held_by(&mut f, &s1(), false);
+                let e = f.hand(&s1(), &lease, std::process::id()).unwrap_err();
+                assert_eq!(e.code(), "invalid_pid");
+            }
+        }
+
+        mod on_someone_elses_lease {
+            use super::*;
+
+            #[test]
+            fn refuses_with_not_holder() {
+                let mut f = fixture();
+                let lease = held_by(&mut f, &agent_in("s2", "/work/beta/.git"), false);
+                let bench = Bench::spawn();
+                let e = f.hand(&s1(), &lease, bench.pid()).unwrap_err();
+                assert_eq!(e.code(), "not_holder");
+            }
+
+            #[test]
+            fn with_override_hands_it() {
+                let mut f = fixture();
+                let lease = held_by(&mut f, &agent_in("s2", "/work/beta/.git"), false);
+                let bench = Bench::spawn();
+                let mut who = s1();
+                who.override_reason = Some("the user said to keep the soak going".into());
+                f.hand(&who, &lease, bench.pid()).unwrap();
+                assert_eq!(f.holder_of(&lease), bench.holder());
+            }
+        }
+
+        mod on_a_lease_held_by_a_process_already {
+            use super::*;
+
+            #[test]
+            fn the_handing_session_may_hand_it_on() {
+                let mut f = fixture();
+                let (lease, _first) = handed(&mut f);
+                let second = Bench::spawn();
+                f.hand(&s1(), &lease, second.pid()).unwrap();
+                assert_eq!(f.holder_of(&lease), second.holder());
+            }
+        }
+    }
+
+    mod acquire_held_by {
+        use super::*;
+
+        fn held_by_req(pid: u32) -> AcquireRequest {
+            let mut r = req("board", 10 * MIN, Priority::Normal, "soak");
+            r.held_by = Some(pid);
+            r
+        }
+
+        mod on_a_free_unit {
+            use super::*;
+
+            #[test]
+            fn grants_to_the_process_of_the_pid() {
+                let mut f = fixture();
+                f.seed("board", &["u1"]);
+                let bench = Bench::spawn();
+                let g = f.grant(&s1(), held_by_req(bench.pid()));
+                assert_eq!(f.holder_of(&g.lease_id), bench.holder());
+            }
+
+            #[test]
+            fn handed_by_is_the_caller() {
+                let mut f = fixture();
+                f.seed("board", &["u1"]);
+                let bench = Bench::spawn();
+                let g = f.grant(&s1(), held_by_req(bench.pid()));
+                assert_eq!(f.handed_by(&g.lease_id), Some(s1().holder));
+            }
+
+            #[test]
+            fn the_grant_names_the_process() {
+                let mut f = fixture();
+                f.seed("board", &["u1"]);
+                let bench = Bench::spawn();
+                let g = f.grant(&s1(), held_by_req(bench.pid()));
+                assert_eq!(
+                    g.held_by,
+                    Some(HeldProcess {
+                        pid: bench.pid(),
+                        command: "sleep".into()
+                    })
+                );
+            }
+        }
+
+        mod on_a_pid_that_is_not_running {
+            use super::*;
+
+            #[test]
+            fn refuses_with_invalid_pid() {
+                let mut f = fixture();
+                f.seed("board", &["u1"]);
+                let e = f
+                    .store
+                    .tx(|tx| f.sched.acquire(tx, &s1(), held_by_req(u32::MAX - 1)))
+                    .unwrap_err();
+                assert_eq!(e.code(), "invalid_pid");
+            }
+        }
+    }
+
+    mod expiry {
+        use super::*;
+
+        mod on_the_end_while_the_process_runs {
+            use super::*;
+
+            mod with_nobody_queued {
+                use super::*;
+
+                fn ended(f: &mut Fixture) -> (LeaseId, Bench) {
+                    f.host_alive("s1");
+                    let handed = handed(f);
+                    f.at(T0 + 11 * MIN_MS);
+                    f.tick();
+                    handed
+                }
+
+                #[test]
+                fn stays_held() {
+                    let mut f = fixture();
+                    let (lease, _bench) = ended(&mut f);
+                    assert_eq!(f.state(&lease), "held");
+                }
+
+                #[test]
+                fn the_handing_session_gets_the_expiry_warning() {
+                    let mut f = fixture();
+                    let (lease, _bench) = ended(&mut f);
+                    let warned = f.notices_of(&s1().holder, NoticeKind::ExpiryWarning);
+                    assert_eq!(warned.len(), 1, "{warned:?}");
+                    assert_eq!(warned[0].lease_id.as_ref(), Some(&lease));
+                }
+            }
+
+            mod with_someone_queued {
+                use super::*;
+
+                /// `w` waits for the unit when the handed lease ends.
+                fn waited_on(f: &mut Fixture) -> (LeaseId, Bench) {
+                    f.host_alive("s1");
+                    let handed = handed(f);
+                    f.queue(&caller("w"), req("board", MIN, Priority::Normal, "next"));
+                    f.at(T0 + 11 * MIN_MS);
+                    f.tick();
+                    f.dispatch();
+                    handed
+                }
+
+                #[test]
+                fn stays_held() {
+                    let mut f = fixture();
+                    let (lease, _bench) = waited_on(&mut f);
+                    assert_eq!(f.state(&lease), "held");
+                    assert_eq!(f.count(&holder("w"), NoticeKind::Offered), 0);
+                }
+
+                #[test]
+                fn the_waiters_blocked_by_names_the_process_past_its_end() {
+                    let mut f = fixture();
+                    let (_lease, bench) = waited_on(&mut f);
+                    let again =
+                        f.acquire(&caller("w"), req("board", MIN, Priority::Normal, "next"));
+                    let AcquireOutcome::Queued {
+                        blocked_by:
+                            Some(BlockedBy::Held {
+                                holder,
+                                command,
+                                past_end,
+                                ends_at,
+                                purpose,
+                                ..
+                            }),
+                        ..
+                    } = again
+                    else {
+                        panic!("expected queued behind the bench, got {again:?}");
+                    };
+                    assert_eq!(holder, bench.holder());
+                    assert_eq!(command.as_deref(), Some("sleep"));
+                    assert!(past_end);
+                    assert_eq!(ends_at, Some(T0 + 10 * MIN_MS));
+                    assert_eq!(purpose, "soak");
+                }
+
+                #[test]
+                fn the_waiter_is_given_no_estimated_wait() {
+                    let mut f = fixture();
+                    waited_on(&mut f);
+                    let again =
+                        f.acquire(&caller("w"), req("board", MIN, Priority::Normal, "next"));
+                    let AcquireOutcome::Queued { estimated_wait, .. } = again else {
+                        panic!("expected queued, got {again:?}");
+                    };
+                    assert_eq!(estimated_wait, None);
+                }
+
+                #[test]
+                fn the_handing_session_gets_an_overdue_notice() {
+                    let mut f = fixture();
+                    let (lease, _bench) = waited_on(&mut f);
+                    let told: Vec<Notice> = f
+                        .notices_of(&s1().holder, NoticeKind::ExpiryWarning)
+                        .into_iter()
+                        .filter(|n| n.action.contains("someone is waiting"))
+                        .collect();
+                    assert_eq!(told.len(), 1, "{told:?}");
+                    assert_eq!(told[0].lease_id.as_ref(), Some(&lease));
+                }
+
+                #[test]
+                fn the_overdue_notice_goes_out_once() {
+                    let mut f = fixture();
+                    waited_on(&mut f);
+                    f.dispatch();
+                    f.at(T0 + 30 * MIN_MS);
+                    f.tick();
+                    f.dispatch();
+                    let told = f
+                        .notices_of(&s1().holder, NoticeKind::ExpiryWarning)
+                        .into_iter()
+                        .filter(|n| n.action.contains("someone is waiting"))
+                        .count();
+                    assert_eq!(told, 1);
+                }
+            }
+
+            mod with_someone_queueing_after_the_end {
+                use super::*;
+
+                #[test]
+                fn stays_held_and_the_handing_session_is_told() {
+                    let mut f = fixture();
+                    f.host_alive("s1");
+                    let (lease, _bench) = handed(&mut f);
+                    f.at(T0 + 11 * MIN_MS);
+                    f.tick();
+                    f.queue(&caller("w"), req("board", MIN, Priority::Normal, "next"));
+                    f.dispatch();
+                    assert_eq!(f.state(&lease), "held");
+                    let told = f
+                        .notices_of(&s1().holder, NoticeKind::ExpiryWarning)
+                        .into_iter()
+                        .filter(|n| n.action.contains("someone is waiting"))
+                        .count();
+                    assert_eq!(told, 1);
+                }
+            }
+        }
+
+        mod on_an_agent_lease {
+            use super::*;
+
+            /// Soft expiry is unchanged: someone waiting calls it in.
+            #[test]
+            fn someone_waiting_still_calls_it_in() {
+                let mut f = fixture();
+                let lease = held_by(&mut f, &s1(), false);
+                f.at(T0 + 11 * MIN_MS);
+                f.tick();
+                f.queue(&caller("w"), req("board", MIN, Priority::Normal, "next"));
+                f.dispatch();
+                assert_eq!(f.state(&lease), "cleaning");
+            }
+        }
+    }
+
+    mod management {
+        use super::*;
+
+        fn release_as(f: &mut Fixture, who: &Caller, lease: &LeaseId) -> Result<(), String> {
+            f.release(who, lease)
+                .map(drop)
+                .map_err(|e| e.code().to_owned())
+        }
+
+        fn extend_as(f: &mut Fixture, who: &Caller, lease: &LeaseId) -> Result<(), String> {
+            f.extend(who, lease, T0 + 60 * MIN_MS)
+                .map(drop)
+                .map_err(|e| e.code().to_owned())
+        }
+
+        fn note_as(f: &mut Fixture, who: &Caller) -> Result<(), String> {
+            f.note(who, "soak at 30h").map_err(|e| e.code().to_owned())
+        }
+
+        mod from_the_user {
+            use super::*;
+
+            #[test]
+            fn release_is_allowed() {
+                let mut f = fixture();
+                let (lease, _bench) = handed(&mut f);
+                release_as(&mut f, &caller("me"), &lease).unwrap();
+                assert_eq!(f.state(&lease), "cleaning");
+            }
+
+            #[test]
+            fn extend_is_allowed() {
+                let mut f = fixture();
+                let (lease, _bench) = handed(&mut f);
+                extend_as(&mut f, &caller("me"), &lease).unwrap();
+                assert_eq!(f.column::<i64>(&lease, "ends_at"), T0 + 60 * MIN_MS);
+            }
+
+            #[test]
+            fn note_is_allowed() {
+                let mut f = fixture();
+                let (_lease, _bench) = handed(&mut f);
+                note_as(&mut f, &caller("me")).unwrap();
+            }
+
+            #[test]
+            fn confirm_after_release_is_allowed() {
+                let mut f = fixture();
+                let (lease, _bench) = handed(&mut f);
+                release_as(&mut f, &caller("me"), &lease).unwrap();
+                f.confirm(&caller("me"), &lease, Confirm::Clean).unwrap();
+                assert_eq!(f.state(&lease), "ended");
+            }
+        }
+
+        mod from_the_handing_session {
+            use super::*;
+
+            #[test]
+            fn release_is_allowed() {
+                let mut f = fixture();
+                let (lease, _bench) = handed(&mut f);
+                release_as(&mut f, &s1(), &lease).unwrap();
+                assert_eq!(f.state(&lease), "cleaning");
+            }
+
+            #[test]
+            fn extend_is_allowed() {
+                let mut f = fixture();
+                let (lease, _bench) = handed(&mut f);
+                extend_as(&mut f, &s1(), &lease).unwrap();
+            }
+
+            #[test]
+            fn note_is_allowed() {
+                let mut f = fixture();
+                let (_lease, _bench) = handed(&mut f);
+                note_as(&mut f, &s1()).unwrap();
+            }
+
+            #[test]
+            fn it_sees_the_lease() {
+                let mut f = fixture();
+                let (lease, bench) = handed(&mut f);
+                let seen = f
+                    .store
+                    .tx(|tx| f.sched.get_lease(tx, &s1(), &lease))
+                    .unwrap();
+                assert_eq!(seen.holder, bench.holder());
+            }
+        }
+
+        mod from_an_agent_of_the_leases_project {
+            use super::*;
+
+            #[test]
+            fn release_is_allowed() {
+                let mut f = fixture();
+                let (lease, _bench) = handed(&mut f);
+                release_as(&mut f, &agent_in("s3", PROJECT), &lease).unwrap();
+            }
+
+            #[test]
+            fn extend_is_allowed() {
+                let mut f = fixture();
+                let (lease, _bench) = handed(&mut f);
+                extend_as(&mut f, &agent_in("s3", PROJECT), &lease).unwrap();
+            }
+
+            #[test]
+            fn note_is_allowed() {
+                let mut f = fixture();
+                let (_lease, _bench) = handed(&mut f);
+                note_as(&mut f, &agent_in("s3", PROJECT)).unwrap();
+            }
+        }
+
+        mod from_an_agent_of_another_project {
+            use super::*;
+
+            fn other() -> Caller {
+                agent_in("s9", "/work/beta/.git")
+            }
+
+            /// `release` names another holder's lease as `not_yours`,
+            /// which tells the agent how the user ends it (`--force`).
+            #[test]
+            fn release_is_refused() {
+                let mut f = fixture();
+                let (lease, _bench) = handed(&mut f);
+                assert_eq!(
+                    release_as(&mut f, &other(), &lease),
+                    Err("not_yours".to_owned())
+                );
+                assert_eq!(f.state(&lease), "held");
+            }
+
+            #[test]
+            fn extend_is_refused_not_holder() {
+                let mut f = fixture();
+                let (lease, _bench) = handed(&mut f);
+                assert_eq!(
+                    extend_as(&mut f, &other(), &lease),
+                    Err("not_holder".to_owned())
+                );
+            }
+
+            #[test]
+            fn note_is_refused_not_holder() {
+                let mut f = fixture();
+                let (_lease, _bench) = handed(&mut f);
+                assert_eq!(note_as(&mut f, &other()), Err("not_holder".to_owned()));
+            }
+
+            #[test]
+            fn the_lease_stays_hidden() {
+                let mut f = fixture();
+                let (lease, _bench) = handed(&mut f);
+                let e = f
+                    .store
+                    .tx(|tx| f.sched.get_lease(tx, &other(), &lease))
+                    .unwrap_err();
+                assert_eq!(e.code(), "not_found");
+            }
+        }
+
+        mod may_manage {
+            use leclerk::store::leases;
+
+            use super::*;
+
+            fn row(f: &mut Fixture, lease: &LeaseId) -> leases::LeaseRow {
+                f.with_tx(|tx| leases::find_lease(tx, lease).unwrap().unwrap())
+            }
+
+            #[test]
+            fn an_agent_lease_is_its_holders_alone() {
+                let mut f = fixture();
+                let lease = held_by(&mut f, &s1(), false);
+                let lease = row(&mut f, &lease);
+                assert!(Scheduler::may_manage(&s1(), &lease));
+                assert!(!Scheduler::may_manage(&agent_in("s3", PROJECT), &lease));
+                assert!(!Scheduler::may_manage(&caller("me"), &lease));
+            }
+
+            #[test]
+            fn a_process_held_lease_is_the_user_the_handing_session_and_the_project() {
+                let mut f = fixture();
+                let (lease, _bench) = handed(&mut f);
+                let lease = row(&mut f, &lease);
+                assert!(Scheduler::may_manage(&caller("me"), &lease));
+                assert!(Scheduler::may_manage(&s1(), &lease));
+                assert!(Scheduler::may_manage(&agent_in("s3", PROJECT), &lease));
+                assert!(!Scheduler::may_manage(
+                    &agent_in("s9", "/work/beta/.git"),
+                    &lease
+                ));
+            }
+        }
+    }
+
+    mod notices {
+        use super::*;
+
+        mod while_the_handing_session_is_alive {
+            use super::*;
+
+            #[test]
+            fn notices_about_the_lease_go_to_it() {
+                let mut f = fixture();
+                f.host_alive("s1");
+                let (lease, bench) = handed(&mut f);
+                f.release(&caller("me"), &lease).unwrap();
+                assert_eq!(f.count(&s1().holder, NoticeKind::CleanupWindowStarted), 1);
+                assert_eq!(
+                    f.count(&bench.holder(), NoticeKind::CleanupWindowStarted),
+                    0
+                );
+            }
+        }
+
+        mod after_it_ended {
+            use super::*;
+
+            /// `s1` has no running host: its conversation is over.
+            fn released(f: &mut Fixture) -> (LeaseId, Bench) {
+                let handed = handed(f);
+                f.release(&caller("me"), &handed.0).unwrap();
+                handed
+            }
+
+            #[test]
+            fn they_stay_pending() {
+                let mut f = fixture();
+                let (_lease, bench) = released(&mut f);
+                assert_eq!(f.count(&s1().holder, NoticeKind::CleanupWindowStarted), 0);
+                assert_eq!(
+                    f.count(&bench.holder(), NoticeKind::CleanupWindowStarted),
+                    1
+                );
+            }
+
+            #[test]
+            fn status_shows_them_to_the_user() {
+                let mut f = fixture();
+                let (lease, _bench) = handed(&mut f);
+                f.at(T0 + 11 * MIN_MS);
+                f.tick();
+                let status = f
+                    .store
+                    .tx(|tx| f.sched.status(tx, &caller("me"), View::All))
+                    .unwrap();
+                let Occupancy::Held(seen) = &status.resources[0].units[0].occupancy else {
+                    panic!("expected held");
+                };
+                assert_eq!(seen.notices.len(), 1, "{seen:?}");
+                assert!(seen.notices[0].contains(lease.as_str()), "{seen:?}");
+            }
+        }
+
+        mod the_handing_sessions_own_leases {
+            use super::*;
+
+            /// So its Stop watcher keeps watching for it.
+            #[test]
+            fn include_the_leases_it_handed() {
+                let mut f = fixture();
+                let (lease, _bench) = handed(&mut f);
+                let mine = f.store.tx(|tx| f.sched.my_leases(tx, &s1())).unwrap();
+                assert_eq!(mine.leases.len(), 1);
+                assert_eq!(mine.leases[0].id, lease);
+            }
         }
     }
 }

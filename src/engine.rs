@@ -259,7 +259,9 @@ impl From<SchedulerError> for ApiError {
             | SchedulerError::NoUnits
             | SchedulerError::BorrowerNotOverrun { .. }
             | SchedulerError::BadState { .. } => ErrorKind::Conflict,
-            SchedulerError::ExtendNotLater { .. } | SchedulerError::Text(_) => ErrorKind::Invalid,
+            SchedulerError::ExtendNotLater { .. }
+            | SchedulerError::Text(_)
+            | SchedulerError::InvalidPid { .. } => ErrorKind::Invalid,
             SchedulerError::Store(_) => ErrorKind::Internal,
         };
         Self::domain(kind, &e)

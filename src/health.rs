@@ -139,6 +139,10 @@ pub struct HealthContext {
     /// The requesting agent's host, its Claude Code process; `None` for a
     /// request that has none (a person's).
     pub host: Option<Host>,
+    /// The processes holding the requesting agent's other leases, which
+    /// its session handed them (its benches, spec §13.1). Empty for anyone
+    /// else.
+    pub benches: Vec<Host>,
 }
 
 /// A process holding a device open.
@@ -147,7 +151,8 @@ pub struct Opener {
     pub pid: u32,
     /// Its command name (`/proc/<pid>/comm`).
     pub command: String,
-    /// It is the requesting agent's host or descends from it.
+    /// It is the requesting agent's host or one of its benches, or
+    /// descends from one.
     pub own: bool,
     /// It descends from another agent session's host; absent from the
     /// answer otherwise. [`openers`] leaves it false: only the scheduler
@@ -527,9 +532,9 @@ fn not_open(path: &Path, ctx: &HealthContext) -> Checked {
 }
 
 /// The processes holding `path` open, found by scanning `/proc/*/fd/*`, in
-/// pid order. This process is never one. Each is `own` when the requester
-/// in `ctx` has a host that is running (same pid, start time and boot) and
-/// the opener is that host or descends from it. Other users' processes
+/// pid order. This process is never one. Each is `own` when it is, or
+/// descends from, the requester's host or one of its benches in `ctx`
+/// that is running (same pid, start time and boot). Other users' processes
 /// whose fds cannot be read are not seen; nothing at `path` has no openers.
 ///
 /// # Errors
@@ -540,7 +545,13 @@ pub fn openers(path: &Path, ctx: &HealthContext) -> io::Result<Vec<Opener>> {
         return Ok(Vec::new());
     };
     let is_device = target.file_type().is_char_device() || target.file_type().is_block_device();
-    let host = ctx.host.as_ref().filter(|h| liveness::host_alive(h));
+    let roots: Vec<u32> = ctx
+        .host
+        .iter()
+        .chain(&ctx.benches)
+        .filter(|h| liveness::host_alive(h))
+        .map(|h| h.pid)
+        .collect();
     let this = std::process::id();
     let mut found = Vec::new();
     for proc in fs::read_dir("/proc")?.flatten() {
@@ -569,7 +580,7 @@ pub fn openers(path: &Path, ctx: &HealthContext) -> io::Result<Vec<Opener>> {
             found.push(Opener {
                 pid,
                 command: comm.trim().to_owned(),
-                own: host.is_some_and(|h| descends(pid, h.pid, parent_of)),
+                own: roots.iter().any(|root| descends(pid, *root, parent_of)),
                 another_session: false,
             });
         }

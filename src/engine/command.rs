@@ -218,6 +218,10 @@ pub struct AcquireArgs {
     /// Grant the unit without its health checks (a specific unit only).
     #[serde(default)]
     pub skip_checks: bool,
+    /// Grant the unit to this running process (`--held-by`); sent only
+    /// when given.
+    #[serde(default)]
+    pub held_by: Option<u32>,
 }
 
 /// `daemon_stop`.
@@ -236,6 +240,15 @@ pub struct DaemonStopArgs {
 #[serde(deny_unknown_fields)]
 pub struct LeaseArgs {
     pub lease_id: LeaseId,
+}
+
+/// `hand`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HandArgs {
+    pub lease_id: LeaseId,
+    /// The running process that holds the lease from now.
+    pub pid: u32,
 }
 
 /// `release`.
@@ -543,12 +556,16 @@ commands! {
     Extend(ExtendArgs) = "extend", read_only: false;
     /// Give a lease back; its cleanup window starts.
     Release(ReleaseArgs) = "release", read_only: false;
+    /// Give a held lease to a running process (a bench), which holds it
+    /// from now until it exits.
+    Hand(HandArgs) = "hand", read_only: false;
     /// One of the caller's leases, in any state.
     GetLease(LeaseArgs) = "get_lease", read_only: true;
     /// The caller's live leases and queued requests.
     ListMyLeases(NoArgs) = "list_my_leases", read_only: true;
-    /// The `User` holder of a live lease (anything else is `not_found`).
-    /// Refused to agent sessions.
+    /// Who the user acts as on a live lease: its `User` holder, or the
+    /// caller itself on a process-held lease (anything else is
+    /// `not_found`). Refused to agent sessions.
     LeaseHolder(LeaseArgs) = "lease_holder", read_only: true;
     /// The `User` holder of a queued request or pending offer (anything
     /// else is `not_found`). Refused to agent sessions.
@@ -655,6 +672,15 @@ impl Command {
             return Err(ApiError::invalid_argument(
                 "--skip-checks needs a specific unit (<resource>/<unit>): you vouch for that one \
                  unit, not for any unit of the resource",
+            ));
+        }
+        if let Self::Acquire(_, args) = self
+            && args.held_by.is_some()
+            && args.interruptible
+        {
+            return Err(ApiError::invalid_argument(
+                "held_by and interruptible do not go together: a process cannot answer a yield \
+                 request",
             ));
         }
         if let Self::UnitHistory(_, args) = self
@@ -814,6 +840,7 @@ impl Command {
             | Self::AdminRelease(_, a) => lease(&a.lease_id),
             Self::Extend(_, a) => lease(&a.lease_id),
             Self::Release(_, a) => lease(&a.lease_id),
+            Self::Hand(_, a) => lease(&a.lease_id),
             Self::Confirm(_, a) => lease(&a.lease_id),
             Self::RequestCleanupExtension(_, a) => lease(&a.lease_id),
             Self::SetInterruptible(_, a) => lease(&a.lease_id),
@@ -945,6 +972,7 @@ impl Command {
                     purpose: a.purpose,
                     override_reason: a.override_reason,
                     skip_checks: a.skip_checks,
+                    held_by: a.held_by,
                 };
                 let outcome = if s.defer_on_check {
                     sched.acquire_unless_checking(tx, &who, req)?
@@ -975,13 +1003,21 @@ impl Command {
                 };
                 encode(LeaseView::from(lease))
             }
+            Self::Hand(who, a) => {
+                let handed = sched.hand(tx, &who, &a.lease_id, a.pid)?;
+                let mut view = encode(LeaseView::from(handed.lease))?;
+                if handed.interruptible_turned_off {
+                    view["interruptible_turned_off"] = json!(true);
+                }
+                Ok(view)
+            }
             Self::GetLease(who, a) => {
                 let mut view = LeaseView::from(sched.get_lease(tx, &who, &a.lease_id)?);
                 view.contended = Some(Scheduler::lease_contended(tx, &a.lease_id)?);
                 encode(view)
             }
-            Self::LeaseHolder(_, a) => {
-                encode(json!({ "holder": sched.user_holder(tx, &a.lease_id)? }))
+            Self::LeaseHolder(who, a) => {
+                encode(json!({ "holder": sched.user_holder(tx, &who, &a.lease_id)? }))
             }
             Self::RequestHolder(_, a) => {
                 encode(json!({ "holder": sched.user_request_holder(tx, &a.request_id)? }))

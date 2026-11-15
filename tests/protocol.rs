@@ -885,6 +885,7 @@ fn req(target: Target) -> AcquireRequest {
         purpose: "test".into(),
         override_reason: None,
         skip_checks: false,
+        held_by: None,
     }
 }
 

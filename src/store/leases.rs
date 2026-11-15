@@ -75,8 +75,15 @@ pub struct LeaseRow {
     pub ended_at: Option<i64>,
     /// `CleanupEnding` was handled for the current cleanup deadline.
     pub cleanup_ending_sent: bool,
-    /// Past its end with nobody waiting, and still held (agents only).
+    /// Held past its end: an agent's with nobody waiting, or a
+    /// process-held one whatever waits.
     pub overdue: bool,
+    /// Who handed the lease to the process that holds it; `None` unless
+    /// the lease is process-held.
+    pub handed_by: Option<HolderRef>,
+    /// Process-held and past its end: its handing session was told that
+    /// someone waits for the unit.
+    pub overdue_told: bool,
 }
 
 /// Values for a new lease row.
@@ -98,6 +105,8 @@ pub struct NewLease<'a> {
     pub override_reason: Option<&'a str>,
     pub dirty: Option<&'a DirtyInfo>,
     pub request_id: Option<&'a RequestId>,
+    /// Set for a lease granted straight to a process (`--held-by`).
+    pub handed_by: Option<&'a HolderRef>,
 }
 
 const LEASE_COLUMNS: &str = "row_id, lease_id, unit_row, resource_row, state, holder, \
@@ -105,7 +114,8 @@ const LEASE_COLUMNS: &str = "row_id, lease_id, unit_row, resource_row, state, ho
      claim_deadline, cleanup_deadline, override_reason, dirty_info, request_id, warning_sent, \
      cleanup_cause, extension_used, yield_request, yield_asked_at, yield_deadline, \
      paused_remaining_ms, borrower_lease, paused_for_lease, borrow_due_at, overran_sent, \
-     cleanup_confirmed, end_cause, cleanup_ending_sent, overdue, ended_at";
+     cleanup_confirmed, end_cause, cleanup_ending_sent, overdue, ended_at, handed_by, \
+     overdue_told";
 
 fn lease_from_row(r: &Row<'_>) -> rusqlite::Result<Result<LeaseRow, StoreError>> {
     let row: i64 = r.get(0)?;
@@ -142,6 +152,8 @@ fn lease_from_row(r: &Row<'_>) -> rusqlite::Result<Result<LeaseRow, StoreError>>
     let cleanup_ending_sent: bool = r.get(31)?;
     let overdue: bool = r.get(32)?;
     let ended_at: Option<i64> = r.get(33)?;
+    let handed_by: Option<String> = r.get(34)?;
+    let overdue_told: bool = r.get(35)?;
     Ok((|| {
         Ok(LeaseRow {
             row,
@@ -190,6 +202,8 @@ fn lease_from_row(r: &Row<'_>) -> rusqlite::Result<Result<LeaseRow, StoreError>>
             cleanup_ending_sent,
             overdue,
             ended_at,
+            handed_by: handed_by.map(|h| serde_json::from_str(&h)).transpose()?,
+            overdue_told,
         })
     })())
 }
@@ -231,8 +245,8 @@ pub fn insert_lease(tx: &Tx, new: &NewLease<'_>) -> Result<i64, StoreError> {
     tx.conn().execute(
         "INSERT INTO leases (lease_id, unit_row, resource_row, state, holder, project_key, \
          priority, interruptible, purpose, duration_ms, created_at, ends_at, claim_deadline, \
-         override_reason, dirty_info, request_id) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+         override_reason, dirty_info, request_id, handed_by) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
         rusqlite::params![
             new.id.as_str(),
             new.unit_row,
@@ -250,6 +264,7 @@ pub fn insert_lease(tx: &Tx, new: &NewLease<'_>) -> Result<i64, StoreError> {
             new.override_reason,
             new.dirty.map(serde_json::to_string).transpose()?,
             new.request_id.map(RequestId::as_str),
+            new.handed_by.map(serde_json::to_string).transpose()?,
         ],
     )?;
     Ok(tx.conn().last_insert_rowid())
@@ -353,8 +368,8 @@ pub fn timed_leases(tx: &Tx) -> Result<Vec<LeaseRow>, StoreError> {
 /// [`StoreError`] on SQL failure.
 pub fn set_extended(tx: &Tx, row: i64, ends_at: i64, duration_ms: i64) -> Result<(), StoreError> {
     tx.conn().execute(
-        "UPDATE leases SET ends_at = ?2, duration_ms = ?3, warning_sent = 0, overdue = 0 \
-         WHERE row_id = ?1",
+        "UPDATE leases SET ends_at = ?2, duration_ms = ?3, warning_sent = 0, overdue = 0, \
+         overdue_told = 0 WHERE row_id = ?1",
         rusqlite::params![row, ends_at, duration_ms],
     )?;
     Ok(())
@@ -367,6 +382,43 @@ pub fn set_extended(tx: &Tx, row: i64, ends_at: i64, duration_ms: i64) -> Result
 pub fn set_overdue(tx: &Tx, row: i64) -> Result<(), StoreError> {
     tx.conn()
         .execute("UPDATE leases SET overdue = 1 WHERE row_id = ?1", [row])?;
+    Ok(())
+}
+
+/// Record that the handing session of process-held lease `row` was told
+/// someone waits for its unit.
+///
+/// # Errors
+/// [`StoreError`] on SQL failure.
+pub fn set_overdue_told(tx: &Tx, row: i64) -> Result<(), StoreError> {
+    tx.conn().execute(
+        "UPDATE leases SET overdue_told = 1 WHERE row_id = ?1",
+        [row],
+    )?;
+    Ok(())
+}
+
+/// Hand lease `row` to process `holder` on behalf of `handed_by`: it is
+/// process-held from now, never interruptible, and a pending yield ask on
+/// it lapses.
+///
+/// # Errors
+/// [`StoreError`] on SQL failure.
+pub fn set_handed(
+    tx: &Tx,
+    row: i64,
+    holder: &HolderRef,
+    handed_by: &HolderRef,
+) -> Result<(), StoreError> {
+    tx.conn().execute(
+        "UPDATE leases SET holder = ?2, handed_by = ?3, interruptible = 0, \
+         yield_request = NULL, yield_deadline = NULL WHERE row_id = ?1",
+        rusqlite::params![
+            row,
+            serde_json::to_string(holder)?,
+            serde_json::to_string(handed_by)?
+        ],
+    )?;
     Ok(())
 }
 

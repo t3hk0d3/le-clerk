@@ -16,6 +16,7 @@ use crate::model::{
     UnitNote, check_note,
 };
 use crate::scheduler::dispatch::{HealthCache, QueueSnapshot};
+use crate::scheduler::hand::{self, held_process, process_held};
 use crate::scheduler::{
     Lease, Scheduler, SchedulerError, can_see, clerk_actor, group, millis, notify,
 };
@@ -306,7 +307,11 @@ impl Scheduler {
         Ok((resource.id, unit))
     }
 
-    /// A notice to the holder of `lease` about it.
+    /// A notice to the holder of `lease` about it. For a process-held
+    /// lease, which its process cannot read, the notice goes to the agent
+    /// session that handed it while that session runs (its watcher wakes
+    /// it); otherwise it stays pending under the process holder, where
+    /// `status` shows it to the user.
     pub(super) fn lease_notice(
         &self,
         tx: &Tx,
@@ -315,7 +320,15 @@ impl Scheduler {
         action: String,
     ) -> Result<Notice, SchedulerError> {
         let (resource, unit) = Self::names(tx, lease)?;
-        let mut notice = Notice::new(lease.holder.clone(), kind, action, self.now());
+        let recipient = match &lease.handed_by {
+            Some(handing @ HolderRef::AgentSession { session_id })
+                if process_held(lease) && hand::session_running(tx, session_id)? =>
+            {
+                handing.clone()
+            }
+            _ => lease.holder.clone(),
+        };
+        let mut notice = Notice::new(recipient, kind, action, self.now());
         notice.lease_id = Some(lease.id.clone());
         notice.request_id.clone_from(&lease.request_id);
         notice.resource = Some(resource);
@@ -325,25 +338,31 @@ impl Scheduler {
 
     /// Send the expiry warning of `lease`, once. A lease already past its
     /// end (a backlog after downtime) is about to expire in the same tick,
-    /// so the stale warning is skipped.
+    /// so the stale warning is skipped; a process-held lease does not
+    /// expire, so its handing session is told all the same.
     fn warn(&self, tx: &Tx, lease: &LeaseRow) -> Result<(), SchedulerError> {
         leases::set_warning_sent(tx, lease.row)?;
         let Some(ends_at) = lease.ends_at else {
             return Ok(());
         };
-        if ends_at <= self.now() {
+        let process = held_process(lease);
+        if ends_at <= self.now() && process.is_none() {
             return Ok(());
         }
-        let mut notice = self.lease_notice(
-            tx,
-            lease,
-            NoticeKind::ExpiryWarning,
-            format!(
+        let action = match process {
+            Some(p) => format!(
+                "Lease {0}, held by process pid {1} ({2}), reaches its end; it stays held while \
+                 the process runs. `clerk extend {0} --for <d>` if the bench needs longer, or \
+                 `clerk release {0}` once it is done.",
+                lease.id, p.pid, p.command
+            ),
+            None => format!(
                 "Lease {} expires soon; extend it if you need more time, or wrap up and release \
                  it.",
                 lease.id
             ),
-        )?;
+        };
+        let mut notice = self.lease_notice(tx, lease, NoticeKind::ExpiryWarning, action)?;
         notice.deadline = Some(ends_at);
         notify(tx, notice, lease.project.as_ref(), None)?;
         Ok(())
@@ -393,15 +412,21 @@ impl Scheduler {
         Ok(())
     }
 
-    /// Whether `lease`, at its end, stays held instead of expiring: an
-    /// agent's lease with nobody waiting for the unit. (A dead session's
-    /// leases are ended by its grace, so an agent lease here is live.)
+    /// Whether `lease`, at its end, stays held instead of expiring: a
+    /// process-held lease, whatever waits (its process may still be using
+    /// the unit; it ends when the process does), or an agent's lease with
+    /// nobody waiting for the unit. (A dead session's leases are ended by
+    /// its grace, so an agent lease here is live.)
     fn stays_past_end(tx: &Tx, lease: &LeaseRow) -> Result<bool, SchedulerError> {
+        if process_held(lease) {
+            return Ok(true);
+        }
         Ok(matches!(lease.holder, HolderRef::AgentSession { .. }) && !Self::has_waiter(tx, lease)?)
     }
 
-    /// A held lease reached its end: it goes overdue (soft expiry) or
-    /// expires.
+    /// A held lease reached its end: it goes overdue (soft expiry, or a
+    /// process-held lease) or expires. The handing session of a
+    /// process-held lease someone waits for is told at once.
     fn reach_end(&self, tx: &Tx, lease: &LeaseRow) -> Result<(), SchedulerError> {
         if !Self::stays_past_end(tx, lease)? {
             return self.expire(tx, lease);
@@ -412,6 +437,41 @@ impl Scheduler {
             self.now(),
             &clerk_actor(),
             "lease_overdue",
+            &json!({ "lease": lease.id, "holder": lease.holder }),
+        )?;
+        if process_held(lease) && !lease.overdue_told && Self::has_waiter(tx, lease)? {
+            self.tell_overdue(tx, lease)?;
+        }
+        Ok(())
+    }
+
+    /// Someone waits for the unit of process-held `lease`, past its end:
+    /// it stays held while its process runs, and its handing session is
+    /// told, once per end.
+    pub(super) fn tell_overdue(&self, tx: &Tx, lease: &LeaseRow) -> Result<(), SchedulerError> {
+        leases::set_overdue_told(tx, lease.row)?;
+        let process = held_process(lease).map_or_else(String::new, |p| {
+            format!(", held by process pid {} ({}),", p.pid, p.command)
+        });
+        let mut notice = self.lease_notice(
+            tx,
+            lease,
+            NoticeKind::ExpiryWarning,
+            format!(
+                "Lease {0}{process} is past its end and someone is waiting for the unit; it \
+                 stays held while the process runs. `clerk release {0}` if the bench is done, \
+                 `clerk extend {0} --for <d>` if it still needs the unit, and tell the user who \
+                 waits.",
+                lease.id
+            ),
+        )?;
+        notice.deadline = lease.ends_at;
+        notify(tx, notice, lease.project.as_ref(), None)?;
+        audit::record(
+            tx,
+            self.now(),
+            &clerk_actor(),
+            "overdue_told",
             &json!({ "lease": lease.id, "holder": lease.holder }),
         )?;
         Ok(())
@@ -484,10 +544,20 @@ impl Scheduler {
         Ok(lease)
     }
 
-    /// Load a lease the caller releases: another holder's is `NotYours`.
+    /// Load a lease the caller may manage ([`Scheduler::may_manage`]).
+    fn managed_lease(tx: &Tx, who: &Caller, id: &LeaseId) -> Result<LeaseRow, SchedulerError> {
+        let lease = leases::find_lease(tx, id)?.ok_or(SchedulerError::NotFound)?;
+        if !Self::may_manage(who, &lease) {
+            return Err(SchedulerError::NotHolder);
+        }
+        Ok(lease)
+    }
+
+    /// Load a lease the caller releases: one it may not manage is
+    /// `NotYours`.
     fn lease_to_release(tx: &Tx, who: &Caller, id: &LeaseId) -> Result<LeaseRow, SchedulerError> {
         let lease = leases::find_lease(tx, id)?.ok_or(SchedulerError::NotFound)?;
-        if lease.holder != who.holder {
+        if !Self::may_manage(who, &lease) {
             return Err(SchedulerError::NotYours {
                 holder_kind: lease.holder.kind(),
             });
@@ -520,7 +590,7 @@ impl Scheduler {
         new_ends_at: i64,
     ) -> Result<Lease, SchedulerError> {
         let now = self.now();
-        let lease = Self::own_lease(tx, who, id)?;
+        let lease = Self::managed_lease(tx, who, id)?;
         if lease.state != LeaseState::Held {
             return Err(SchedulerError::BadState { state: lease.state });
         }
@@ -660,13 +730,15 @@ impl Scheduler {
     }
 
     /// Set (or, with an empty `text`, clear) the note on a unit, as the
-    /// user or as the agent holding it. Returns the note now on the unit.
+    /// user or as an agent that may manage the unit's held or cleaning
+    /// lease (its holder, or for a process-held lease the handing session
+    /// or an agent of its project). Returns the note now on the unit.
     ///
     /// # Errors
     /// [`SchedulerError::Text`] over the note limit;
     /// [`SchedulerError::NotFound`] for a resource or unit the caller cannot
-    /// see; [`SchedulerError::NotHolder`] for an agent that does not hold
-    /// the unit (a held or cleaning lease of its own).
+    /// see; [`SchedulerError::NotHolder`] for an agent that may manage no
+    /// such lease on the unit.
     pub fn note_unit(
         &self,
         tx: &Tx,
@@ -683,7 +755,7 @@ impl Scheduler {
             let lease = leases::live_leases_on(tx, &[unit.row])?
                 .into_iter()
                 .find(|l| {
-                    l.holder == who.holder
+                    Self::may_manage(who, l)
                         && matches!(l.state, LeaseState::Held | LeaseState::Cleaning)
                 })
                 .ok_or(SchedulerError::NotHolder)?;
@@ -755,14 +827,14 @@ impl Scheduler {
         Self::view(tx, &lease.id)
     }
 
-    /// A cleaning lease the caller holds whose window is still open.
+    /// A cleaning lease the caller may manage whose window is still open.
     fn open_cleanup(
         tx: &Tx,
         who: &Caller,
         id: &LeaseId,
         now: i64,
     ) -> Result<LeaseRow, SchedulerError> {
-        let lease = Self::own_lease(tx, who, id)?;
+        let lease = Self::managed_lease(tx, who, id)?;
         if lease.state != LeaseState::Cleaning {
             return Err(SchedulerError::BadState { state: lease.state });
         }
@@ -805,7 +877,7 @@ impl Scheduler {
             return Ok(None);
         }
         let now = self.now();
-        let found = Self::own_lease(tx, who, id)?;
+        let found = Self::managed_lease(tx, who, id)?;
         if found.state == LeaseState::Ended && found.cleanup_confirmed == Some(true) {
             let mut view = Self::lease_view(tx, found)?;
             view.already = true;

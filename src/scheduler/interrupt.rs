@@ -797,6 +797,8 @@ mod tests {
             ended_at: None,
             cleanup_ending_sent: false,
             overdue: false,
+            handed_by: None,
+            overdue_told: false,
         }
     }
 

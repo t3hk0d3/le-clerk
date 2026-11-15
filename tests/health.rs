@@ -348,7 +348,10 @@ mod not_open {
     }
 
     fn hosted_by(host: Host) -> HealthContext {
-        HealthContext { host: Some(host) }
+        HealthContext {
+            host: Some(host),
+            benches: Vec::new(),
+        }
     }
 
     fn checked_for(ctx: &HealthContext, path: &Path) -> Checked {
@@ -579,6 +582,59 @@ mod not_open {
             let child = Child::open(f.path());
             let msg = unhealthy(not_open_for(&HealthContext::default(), f.path()));
             assert_eq!(msg, format!("open by pid {} (sleep)", child.pid()));
+        }
+    }
+
+    /// Spec §13.3: a process holding another lease of the same session (a
+    /// bench it handed one, §13.1) is the agent's own.
+    mod on_an_opener_holding_another_lease_of_the_same_session {
+        use super::*;
+
+        /// The context of an agent whose host is elsewhere and whose
+        /// bench is `bench`.
+        fn with_bench(bench: Host) -> HealthContext {
+            HealthContext {
+                host: None,
+                benches: vec![bench],
+            }
+        }
+
+        fn bench_of(pid: u32) -> Host {
+            Host {
+                pid,
+                start_time: liveness::start_time(pid).unwrap(),
+                boot_id: liveness::boot_id(),
+            }
+        }
+
+        #[test]
+        fn passes() {
+            let f = tempfile::NamedTempFile::new().unwrap();
+            let orphan = Orphan::open(f.path());
+            assert_eq!(
+                not_open_for(&with_bench(bench_of(orphan.0)), f.path()),
+                HealthResult::Healthy
+            );
+        }
+
+        #[test]
+        fn reports_it_as_own() {
+            let f = tempfile::NamedTempFile::new().unwrap();
+            let orphan = Orphan::open(f.path());
+            let openers = health::openers(f.path(), &with_bench(bench_of(orphan.0))).unwrap();
+            assert_eq!(openers.len(), 1);
+            assert!(openers[0].own, "{openers:?}");
+        }
+
+        /// Review Focus: a pid reused is not the bench.
+        #[test]
+        fn fails_for_a_bench_pid_with_another_start_time() {
+            let f = tempfile::NamedTempFile::new().unwrap();
+            let orphan = Orphan::open(f.path());
+            let mut bench = bench_of(orphan.0);
+            bench.start_time += 1;
+            let msg = unhealthy(not_open_for(&with_bench(bench), f.path()));
+            assert_eq!(msg, format!("open by pid {} (sleep)", orphan.0));
         }
     }
 }

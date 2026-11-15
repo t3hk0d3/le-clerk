@@ -56,6 +56,7 @@ fn req(resource: &str, priority: Priority) -> AcquireRequest {
         purpose: format!("{priority:?} job"),
         override_reason: None,
         skip_checks: false,
+        held_by: None,
     }
 }
 
@@ -830,6 +831,152 @@ mod holder_liveness {
             assert_eq!(f.probe(), Vec::new());
             assert_eq!(f.state(&lease), "held");
             assert_eq!(f.queued_for(&user("w")), 1);
+        }
+    }
+}
+
+/// Spec §13.1: a lease handed to a bench process ends when the process
+/// does, as any `CliProcess` lease.
+mod process_held {
+    use serde_json::json;
+
+    use super::*;
+
+    fn s1() -> Caller {
+        as_caller(HolderRef::AgentSession {
+            session_id: "s1".into(),
+        })
+    }
+
+    /// `s1` holds `board/u1` and hands it to a running `sleep`; `w`
+    /// waits for the unit.
+    fn handed(f: &mut Fixture) -> (LeaseId, Sleeper) {
+        let lease = f.grant(&s1(), req("board", Priority::Normal)).lease_id;
+        let bench = Sleeper::spawn();
+        f.store
+            .tx(|tx| f.sched.hand(tx, &s1(), &lease, bench.0.id()))
+            .unwrap();
+        f.queue(&caller("w"), req("board", Priority::Normal));
+        (lease, bench)
+    }
+
+    /// Rewrite the stored holder of `lease` as `edit` makes it, standing
+    /// for a pid reused after its process exited.
+    fn rewrite_holder(f: &mut Fixture, lease: &LeaseId, edit: impl Fn(&mut serde_json::Value)) {
+        let mut holder: serde_json::Value =
+            serde_json::from_str(&f.column::<String>(lease, "holder")).unwrap();
+        edit(&mut holder);
+        f.with_tx(|tx| {
+            tx.conn()
+                .execute(
+                    "UPDATE leases SET holder = ?2 WHERE lease_id = ?1",
+                    [lease.as_str(), &holder.to_string()],
+                )
+                .unwrap()
+        });
+    }
+
+    mod while_the_process_runs {
+        use super::*;
+
+        #[test]
+        fn the_probe_leaves_the_lease_held() {
+            let mut f = fixture();
+            let (lease, _bench) = handed(&mut f);
+            assert_eq!(f.probe(), Vec::new());
+            assert_eq!(f.state(&lease), "held");
+        }
+    }
+
+    mod on_the_process_exiting {
+        use super::*;
+
+        fn exited() -> (Fixture, LeaseId) {
+            let mut f = fixture();
+            let (lease, mut bench) = handed(&mut f);
+            bench.kill();
+            f.probe();
+            (f, lease)
+        }
+
+        #[test]
+        fn the_lease_ends_holder_gone() {
+            let (mut f, lease) = exited();
+            assert_eq!(f.state(&lease), "ended");
+            assert_eq!(f.column::<String>(&lease, "end_cause"), "holder_gone");
+        }
+
+        #[test]
+        fn its_cleanup_is_unconfirmed() {
+            let (mut f, lease) = exited();
+            assert!(!f.column::<bool>(&lease, "cleanup_confirmed"));
+        }
+
+        #[test]
+        fn the_unit_goes_on_dirty() {
+            let (mut f, _lease) = exited();
+            let offered = f.offered_lease(&user("w"));
+            let carried: String = f.column(&offered, "dirty_info");
+            let dirty: DirtyInfo = serde_json::from_str(&carried).unwrap();
+            assert_eq!(dirty.reason, DirtyReason::HolderGone);
+        }
+    }
+
+    mod on_a_release_before_the_process_exits {
+        use super::*;
+
+        #[test]
+        fn the_lease_keeps_its_release() {
+            let mut f = fixture();
+            let (lease, mut bench) = handed(&mut f);
+            f.release(&s1(), &lease);
+            f.confirm(&s1(), &lease, Confirm::Clean);
+            bench.kill();
+            f.probe();
+            assert_eq!(f.column::<String>(&lease, "end_cause"), "released");
+            assert!(f.column::<bool>(&lease, "cleanup_confirmed"));
+        }
+    }
+
+    /// Review Focus: a pid reused (another start time, or another boot)
+    /// must end the lease, never keep it.
+    mod on_the_pid_reused {
+        use super::*;
+
+        #[test]
+        fn another_start_time_ends_the_lease() {
+            let mut f = fixture();
+            let (lease, _bench) = handed(&mut f);
+            rewrite_holder(&mut f, &lease, |h| {
+                h["start_time"] = json!(h["start_time"].as_u64().unwrap() + 1);
+            });
+            f.probe();
+            assert_eq!(f.state(&lease), "ended");
+            assert_eq!(f.column::<String>(&lease, "end_cause"), "holder_gone");
+        }
+
+        #[test]
+        fn another_boot_ends_the_lease() {
+            if liveness::boot_id().is_none() {
+                return; // No boot id to tell boots apart on this system.
+            }
+            let mut f = fixture();
+            let (lease, _bench) = handed(&mut f);
+            rewrite_holder(&mut f, &lease, |h| {
+                h["boot_id"] = json!("00000000-0000-0000-0000-000000000000");
+            });
+            f.probe();
+            assert_eq!(f.state(&lease), "ended");
+            assert_eq!(f.column::<String>(&lease, "end_cause"), "holder_gone");
+        }
+
+        #[test]
+        fn the_hand_records_the_boot() {
+            let mut f = fixture();
+            let (lease, _bench) = handed(&mut f);
+            let holder: serde_json::Value =
+                serde_json::from_str(&f.column::<String>(&lease, "holder")).unwrap();
+            assert_eq!(holder["boot_id"].as_str(), liveness::boot_id().as_deref());
         }
     }
 }

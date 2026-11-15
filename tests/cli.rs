@@ -9734,6 +9734,262 @@ mod cli {
             }
         }
     }
+
+    /// Spec §13.1: `clerk hand` and `acquire --held-by`.
+    mod process_held {
+        use super::*;
+
+        /// A process outside this test's process tree, standing for a
+        /// bench (it keeps a file of its own open).
+        fn bench(env: &Env) -> Orphan {
+            let path = env.home().join("bench-log");
+            fs::write(&path, b"").unwrap();
+            Orphan::open(&path)
+        }
+
+        /// `sess-1` in `alpha` holds `board/u1` for 10 minutes.
+        fn agent_lease(env: &Env, dir: &Path, interruptible: bool) -> String {
+            let mut args = vec!["acquire", "board/u1", "--for", "10m", "--purpose", "soak"];
+            if interruptible {
+                args.push("--interruptible");
+            }
+            lease_of(&json_of(env.agent("sess-1", dir).args(&args)))
+        }
+
+        /// `sess-1` holds `board/u1` and hands it to a bench; the answer,
+        /// the lease and the bench.
+        fn handed(env: &Env, interruptible: bool) -> (Value, String, Orphan) {
+            seed(env, "board", "k1");
+            let dir = env.dir("alpha");
+            let lease = agent_lease(env, &dir, interruptible);
+            let bench = bench(env);
+            let body = json_of(env.agent("sess-1", &dir).args([
+                "hand",
+                &lease,
+                "--pid",
+                &bench.0.to_string(),
+            ]));
+            (body, lease, bench)
+        }
+
+        mod hand {
+            use super::*;
+
+            mod on_a_lease_of_the_agent_and_a_running_pid {
+                use super::*;
+
+                #[test]
+                fn the_lease_follows_the_process() {
+                    let env = Env::new();
+                    let (body, _lease, bench) = handed(&env, false);
+                    assert_eq!(body["holder"]["kind"], "cli_process", "{body}");
+                    assert_eq!(body["holder"]["pid"], bench.0, "{body}");
+                }
+
+                #[test]
+                fn the_summary_names_the_process() {
+                    let env = Env::new();
+                    let (body, _lease, bench) = handed(&env, false);
+                    let summary = body["summary"].to_string();
+                    assert!(summary.contains(&format!("pid {}", bench.0)), "{summary}");
+                }
+            }
+
+            mod on_an_interruptible_lease {
+                use super::*;
+
+                #[test]
+                fn the_answer_says_it_is_no_longer_interruptible() {
+                    let env = Env::new();
+                    let (body, _lease, _bench) = handed(&env, true);
+                    assert_eq!(body["interruptible"], false, "{body}");
+                    assert_eq!(body["interruptible_turned_off"], true, "{body}");
+                    let summary = body["summary"].to_string();
+                    assert!(summary.contains("no longer interruptible"), "{summary}");
+                }
+            }
+
+            mod on_a_pid_that_is_not_running {
+                use super::*;
+
+                #[test]
+                fn refuses_with_invalid_pid() {
+                    let env = Env::new();
+                    seed(&env, "board", "k1");
+                    let dir = env.dir("alpha");
+                    let lease = agent_lease(&env, &dir, false);
+                    let error = error_of(
+                        env.agent("sess-1", &dir)
+                            .args(["hand", &lease, "--pid", "4194304"]),
+                        2,
+                    );
+                    assert_eq!(error["code"], "invalid_pid", "{error}");
+                }
+            }
+        }
+
+        mod acquire_held_by {
+            use super::*;
+
+            #[test]
+            fn grants_to_the_process() {
+                let env = Env::new();
+                seed(&env, "board", "k1");
+                let dir = env.dir("alpha");
+                let bench = bench(&env);
+                let body = json_of(env.agent("sess-1", &dir).args([
+                    "acquire",
+                    "board/u1",
+                    "--for",
+                    "10m",
+                    "--held-by",
+                    &bench.0.to_string(),
+                ]));
+                assert_eq!(body["outcome"], "granted", "{body}");
+                assert_eq!(body["held_by"]["pid"], bench.0, "{body}");
+                let summary = body["summary"].to_string();
+                assert!(summary.contains(&format!("pid {}", bench.0)), "{summary}");
+            }
+
+            #[test]
+            fn with_interruptible_is_a_usage_error() {
+                let env = Env::new();
+                seed(&env, "board", "k1");
+                let dir = env.dir("alpha");
+                let bench = bench(&env);
+                let error = error_of(
+                    env.agent("sess-1", &dir).args([
+                        "acquire",
+                        "board/u1",
+                        "--for",
+                        "10m",
+                        "--interruptible",
+                        "--held-by",
+                        &bench.0.to_string(),
+                    ]),
+                    2,
+                );
+                assert_eq!(error["code"], "usage_error", "{error}");
+            }
+
+            #[test]
+            fn the_daemon_refuses_it_with_interruptible_too() {
+                let env = Env::new();
+                seed(&env, "board", "k1");
+                let bench = bench(&env);
+                let error = env
+                    .rpc(
+                        "acquire",
+                        &user("x"),
+                        json!({
+                            "target": {"resource": "board"},
+                            "duration_ms": 60_000,
+                            "purpose": "soak",
+                            "interruptible": true,
+                            "held_by": bench.0,
+                        }),
+                    )
+                    .unwrap_err();
+                assert_eq!(error.code, "invalid_argument", "{error:?}");
+            }
+        }
+
+        mod release {
+            use super::*;
+
+            #[test]
+            fn the_user_ends_an_agents_handed_lease() {
+                let env = Env::new();
+                let (_body, lease, _bench) = handed(&env, false);
+                let body = env.ok(&["release", &lease]);
+                assert_eq!(body["state"], "ended", "{body}");
+            }
+
+            #[test]
+            fn the_handing_session_ends_it() {
+                let env = Env::new();
+                let (_body, lease, _bench) = handed(&env, false);
+                let dir = env.dir("alpha");
+                let body = json_of(env.agent("sess-1", &dir).args(["release", &lease]));
+                assert_eq!(body["state"], "ended", "{body}");
+            }
+
+            #[test]
+            fn an_agent_of_another_project_is_refused() {
+                let env = Env::new();
+                let (_body, lease, _bench) = handed(&env, false);
+                let beta = env.dir("beta");
+                let error = error_of(env.agent("sess-2", &beta).args(["release", &lease]), 4);
+                assert_eq!(error["code"], "not_yours", "{error}");
+            }
+
+            #[test]
+            fn an_agent_of_another_project_ends_it_with_force_and_override() {
+                let env = Env::new();
+                let (_body, lease, _bench) = handed(&env, false);
+                let beta = env.dir("beta");
+                env.agent("sess-2", &beta)
+                    .args(["release", "--force", "--yes", &lease, "--override", "asked"])
+                    .assert()
+                    .success();
+                let status = env.ok(&["status"]);
+                assert_eq!(
+                    status["resources"][0]["units"][0]["occupancy"]["kind"], "free",
+                    "{status}"
+                );
+            }
+        }
+
+        /// Spec §13.3: a bench this session handed a lease is its own.
+        mod not_open {
+            use super::*;
+
+            #[test]
+            fn an_opener_holding_another_lease_of_the_same_session_passes() {
+                let env = Env::new();
+                seed(&env, "board", "k1");
+                let path = env.home().join("tty-u1");
+                fs::write(&path, b"").unwrap();
+                env.ok(&["resource", "create", "dev", "--type", "device"]);
+                env.ok(&["unit", "add", "dev", "u1", "--path", path.to_str().unwrap()]);
+                let bench = Orphan::open(&path);
+                let dir = env.dir("alpha");
+                let lease = agent_lease(&env, &dir, false);
+                json_of(env.agent("sess-1", &dir).args([
+                    "hand",
+                    &lease,
+                    "--pid",
+                    &bench.0.to_string(),
+                ]));
+                let body = json_of(
+                    env.agent("sess-1", &dir)
+                        .args(["acquire", "dev/u1", "--for", "10m"]),
+                );
+                assert_eq!(body["outcome"], "granted", "{body}");
+                assert_eq!(body["own_openers"][0]["pid"], bench.0, "{body}");
+            }
+        }
+
+        mod history {
+            use super::*;
+
+            /// Ruling from Task 26: a person reads an agent's bench as a
+            /// process, never as itself.
+            #[test]
+            fn a_user_caller_reads_the_holder_as_a_process() {
+                let env = Env::new();
+                handed(&env, false);
+                let body = env
+                    .rpc(
+                        "unit_history",
+                        &user("x"),
+                        json!({"resource": "board", "limit": 10}),
+                    )
+                    .unwrap();
+                assert_eq!(body[0]["leases"][0]["holder"], "process", "{body}");
+            }
+        }
+    }
 }
 
 /// Wait up to `limit` for `child`; kill it when it overruns.

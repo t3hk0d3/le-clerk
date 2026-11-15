@@ -94,6 +94,10 @@ pub fn after_error(code: &str) -> String {
         | "settings_empty_field"
         | "settings_zero_port"
         | "extend_not_later" => "Fix the command as the message says and run it again.",
+        "invalid_pid" => {
+            "Fix the command: give the pid of the running bench (for a container, its host pid: \
+             `docker inspect -f '{{.State.Pid}}' <name>`), never 1 or the clerk daemon's."
+        }
         "duplicate_in_scope" | "already_exists" => {
             "It is registered already: use the existing resource and unit the message names."
         }
@@ -197,14 +201,21 @@ fn queued(v: &Value) -> (Vec<String>, String) {
     if let Some(line) = displaced_line(v) {
         summary.push(line);
     }
+    if let Some(pid) = v["hand_to"].as_u64() {
+        summary.push(format!(
+            "The request is yours, not process {pid}'s: once you hold the unit, `clerk hand \
+             <lease> --pid {pid}` gives it to the process."
+        ));
+    }
     summary.push("Exit 6 means queued, not failed: do not acquire again.".to_owned());
     (
         summary,
         format!(
             "The unit is not yours yet. {WOKEN} \
-         `clerk cancel {}` drops the request.{}",
+         `clerk cancel {}` drops the request.{}{}",
             s(v, "request_id"),
-            unhealthy_hint(v)
+            unhealthy_hint(v),
+            held_by_process_hint(v)
         ),
     )
 }
@@ -292,6 +303,18 @@ fn unhealthy_hint(v: &Value) -> &'static str {
     }
 }
 
+/// For a request a process-held lease past its end blocks: it does not
+/// end on its own.
+fn held_by_process_hint(v: &Value) -> &'static str {
+    if v["blocked_by"]["kind"] == "held" && v["blocked_by"]["past_end"] == true {
+        " The unit is held by a running process past its end (see blocked_by): it stays until \
+         the process exits or the lease is released. Ask the user; only on their word, \
+         `--override` takes it."
+    } else {
+        ""
+    }
+}
+
 /// A unix-ms time as local date and time plus how far away.
 fn time(v: &Value) -> String {
     v.as_i64().map_or_else(
@@ -361,6 +384,14 @@ fn granted_summary(v: &Value, lease: &str) -> Vec<String> {
             summary.push(format!("Warning: the device is {w}."));
         }
     }
+    if let Some(p) = v.get("held_by").filter(|p| p.is_object()) {
+        summary.push(format!(
+            "The lease is held by process pid {} ({}): it lasts while that process runs, past \
+             its end, and ends when it exits.",
+            p["pid"],
+            s(p, "command")
+        ));
+    }
     summary
 }
 
@@ -368,6 +399,9 @@ fn granted_summary(v: &Value, lease: &str) -> Vec<String> {
 /// asked to yield.
 fn granted(v: &Value, lease: &str) -> (Vec<String>, String) {
     let summary = granted_summary(v, lease);
+    if v.get("held_by").is_some_and(Value::is_object) {
+        return (summary, held_by_process_next(lease));
+    }
     let wait = if v["interruptible"] == true {
         format!(" {WOKEN}")
     } else {
@@ -380,6 +414,30 @@ fn granted(v: &Value, lease: &str) -> (Vec<String>, String) {
              {lease} --for <d>` for more time).{wait}"
         ),
     )
+}
+
+/// The next step for a lease a process holds: nothing to wait for.
+fn held_by_process_next(lease: &str) -> String {
+    format!(
+        "Nothing to wait for: the clerk tells you if its end passes while someone waits for the \
+         unit. `clerk release {lease}` once the bench is done (`clerk extend {lease} --for <d>` \
+         to move its end)."
+    )
+}
+
+/// The summary and next step of `clerk hand`.
+fn handed(v: &Value, lease: &str) -> (Vec<String>, String) {
+    let mut summary = vec![format!(
+        "Lease {lease} is held by process pid {} now: it lasts while that process runs, past \
+         its end, and ends when it exits (the unit dirty, unless it was released first).",
+        v["holder"]["pid"]
+    )];
+    if v["interruptible_turned_off"] == true {
+        summary.push(
+            "It is no longer interruptible: a process cannot answer a yield request.".to_owned(),
+        );
+    }
+    (summary, held_by_process_next(lease))
 }
 
 /// What each lease needs from its holder now, soonest first: cleanups by
@@ -620,6 +678,7 @@ pub fn note(command: &str, v: &Value) -> (Vec<String>, String) {
                 .to_owned(),
         ),
         "acquire" | "claim" | "attach" | "reclaim" => granted(v, &lease),
+        "hand" => handed(v, &lease),
         "release" if v["state"] == "cleaning" => (
             vec![format!("Lease {lease} is in its cleanup window.")],
             format!("Clean the unit up, then `clerk confirm {lease} clean`."),
@@ -823,6 +882,38 @@ mod tests {
         assert!(after_error("override_required").contains("--override"));
         assert!(after_error("extend_refused").contains("release"));
         assert!(after_error("device_absent").contains("tell the user"));
+    }
+
+    #[test]
+    fn a_bad_pid_says_to_give_the_benchs_pid() {
+        let next = after_error("invalid_pid");
+        assert!(next.starts_with("Fix the command"), "{next}");
+        assert!(next.contains("docker inspect"), "{next}");
+    }
+
+    #[test]
+    fn a_request_behind_a_process_past_its_end_says_to_ask_the_user() {
+        let mut v = json!({"outcome": "queued", "request_id": "R1", "resource": "r",
+                           "position": 1,
+                           "blocked_by": {"kind": "held", "unit": "u", "past_end": true,
+                                          "holder": {"kind": "cli_process", "pid": 7}}});
+        annotate("acquire", &mut v);
+        let next = v["next"].as_str().unwrap();
+        assert!(
+            next.contains("held by a running process past its end"),
+            "{next}"
+        );
+        assert!(next.contains("Ask the user"), "{next}");
+    }
+
+    #[test]
+    fn a_request_behind_a_plain_holder_has_no_process_hint() {
+        let mut v = json!({"outcome": "queued", "request_id": "R1", "resource": "r",
+                           "position": 1,
+                           "blocked_by": {"kind": "held", "unit": "u",
+                                          "holder": {"kind": "cli_process", "pid": 7}}});
+        annotate("acquire", &mut v);
+        assert!(!v["next"].as_str().unwrap().contains("past its end"), "{v}");
     }
 
     #[test]

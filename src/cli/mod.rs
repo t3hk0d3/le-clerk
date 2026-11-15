@@ -202,6 +202,17 @@ enum Command {
     },
     /// Move a lease's end to now plus --for.
     Extend(lease::ExtendArgs),
+    /// Give a held lease to a running process (a bench or container, by
+    /// its host pid): it holds the lease until it exits, past the lease's
+    /// end, and the lease is no longer interruptible.
+    Hand {
+        /// The lease id.
+        lease: String,
+        /// The process's pid; for a container, `docker inspect -f
+        /// '{{.State.Pid}}' <name>`.
+        #[arg(long)]
+        pid: u32,
+    },
     /// Hold a unit while a command runs; the unit's settings are in its
     /// environment (`CLERK_LEASE_ID`, `CLERK_RESOURCE`, `CLERK_UNIT`,
     /// `CLERK_UNIT_<SETTING>`).
@@ -249,6 +260,7 @@ impl Command {
             Self::Cancel { .. } => "cancel",
             Self::Release { .. } => "release",
             Self::Extend(_) => "extend",
+            Self::Hand { .. } => "hand",
             Self::Run(_) => "run",
             Self::Wait(_) => "wait",
             Self::Admin(_) => "admin",
@@ -529,6 +541,7 @@ async fn dispatch(ctx: &Ctx, command: Command) -> anyhow::Result<()> {
         Command::Reclaim { lease } => agent::reclaim(ctx, &lease).await,
         Command::Claim { lease } => agent::claim(ctx, &lease).await,
         Command::Extend(args) => lease::extend(ctx, args).await,
+        Command::Hand { lease, pid } => lease::hand(ctx, lease, pid).await,
         Command::Run(args) => lease::run(ctx, args).await,
         Command::Wait(args) => lease::wait(ctx, args).await,
     }

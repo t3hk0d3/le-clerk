@@ -1040,6 +1040,15 @@ fn leases_text(v: &Value) -> String {
         if !also.is_empty() {
             let _ = write!(t, "\n  also blocks {} (same device)", also.join(", "));
         }
+        // What the clerk told a process-held lease's holder while no
+        // handing session was there to hear it.
+        for notice in o["notices"].as_array().into_iter().flatten() {
+            let _ = write!(
+                t,
+                "\n{}",
+                render::wrap(&format!("notice: {}", text(notice)), 2, width)
+            );
+        }
         out.push(t);
     }
     out.join("\n\n")
@@ -1419,6 +1428,17 @@ mod tests {
         let t = unit_block(&u, 60_000, plain());
         assert!(t.contains("unhealthy: connect failed"), "{t}");
         assert!(t.contains("dirty: override"), "{t}");
+    }
+
+    #[test]
+    fn leases_shows_what_a_process_held_lease_was_told() {
+        let v = json!([{"resource": "r", "unit": "u",
+                        "occupancy": {"kind": "held", "state": "held", "resource": "r",
+                                      "unit": "u", "lease_id": "L1",
+                                      "holder": {"kind": "cli_process", "pid": 7},
+                                      "notices": ["Lease L1 reaches its end."]}}]);
+        let t = leases_text(&v);
+        assert!(t.contains("notice: Lease L1 reaches its end."), "{t}");
     }
 
     #[test]

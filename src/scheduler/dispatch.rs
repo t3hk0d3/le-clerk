@@ -13,7 +13,8 @@ use crate::model::{
     DirtyReason, EndCause, HolderRef, LeaseState, Priority, Resource, ResourceId, Unit, UnitId,
 };
 use crate::scheduler::{
-    Ask, HandedOver, Scheduler, SchedulerError, Verdict, clerk_actor, group, group_busy, notify,
+    Ask, HandedOver, Scheduler, SchedulerError, Verdict, clerk_actor, group, group_busy, hand,
+    notify,
 };
 use crate::store::inventory as inventory_sql;
 use crate::store::leases::{self, LeaseRow, RequestRow};
@@ -25,17 +26,20 @@ use crate::store::{Tx, audit, sessions};
 /// once per pass for each.
 pub(super) type HealthCache = HashMap<(i64, HealthContext), bool>;
 
-/// Who `holder`'s checks run for: an agent session's current host, so that
-/// its own processes do not block it; nobody's for any other holder.
+/// Who `holder`'s checks run for: an agent session's current host and the
+/// processes holding the leases it handed (its benches), so that its own
+/// processes do not block it; nobody's for any other holder.
 ///
 /// # Errors
 /// [`SchedulerError::Store`] on storage failure.
 pub(super) fn health_context(tx: &Tx, holder: &HolderRef) -> Result<HealthContext, SchedulerError> {
-    let host = match holder {
-        HolderRef::AgentSession { session_id } => sessions::current_host(tx, session_id)?,
-        HolderRef::CliProcess { .. } | HolderRef::User { .. } => None,
-    };
-    Ok(HealthContext { host })
+    Ok(match holder {
+        HolderRef::AgentSession { session_id } => HealthContext {
+            host: sessions::current_host(tx, session_id)?,
+            benches: hand::benches_of(tx, session_id)?,
+        },
+        HolderRef::CliProcess { .. } | HolderRef::User { .. } => HealthContext::default(),
+    })
 }
 
 /// Queue order: override requests that displaced a lease first, then higher
@@ -343,10 +347,19 @@ impl Scheduler {
             }))
     }
 
-    /// Start the cleanup of every overdue lease whose unit someone wants.
+    /// Start the cleanup of every overdue agent lease whose unit someone
+    /// wants. A process-held one stays while its process runs: its handing
+    /// session is told someone waits instead, once.
     fn call_in_overdue_leases(&self, tx: &Tx) -> Result<(), SchedulerError> {
         for lease in leases::live_leases(tx)? {
-            if lease.state == LeaseState::Held && lease.overdue && Self::has_waiter(tx, &lease)? {
+            if lease.state != LeaseState::Held || !lease.overdue || !Self::has_waiter(tx, &lease)? {
+                continue;
+            }
+            if hand::process_held(&lease) {
+                if !lease.overdue_told {
+                    self.tell_overdue(tx, &lease)?;
+                }
+            } else {
                 self.call_in_overdue(tx, &lease)?;
             }
         }
@@ -436,6 +449,7 @@ impl Scheduler {
             duration_ms: waiter.duration_ms,
             override_reason: waiter.override_reason.as_deref(),
             request_id: Some(&waiter.id),
+            handed_by: None,
         };
         let handed = self.hand_over(tx, resource, unit, &ask, LeaseState::Offered)?;
         self.remove_request(tx, waiter)?;

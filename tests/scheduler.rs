@@ -61,6 +61,7 @@ fn req(target: Target, duration: Duration, priority: Priority, purpose: &str) ->
         purpose: purpose.into(),
         override_reason: None,
         skip_checks: false,
+        held_by: None,
     }
 }
 
@@ -2889,7 +2890,8 @@ mod health_context {
             assert_eq!(
                 f.contexts(),
                 vec![HealthContext {
-                    host: Some(host(4242))
+                    host: Some(host(4242)),
+                    benches: Vec::new(),
                 }]
             );
         }

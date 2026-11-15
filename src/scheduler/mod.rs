@@ -22,6 +22,7 @@
 pub mod checks;
 mod dispatch;
 mod forced;
+mod hand;
 mod interrupt;
 mod lifecycle;
 pub mod liveness;
@@ -58,6 +59,7 @@ use checks::{CheckBook, CheckJob, CheckState, CheckTicket, HEALTHY_TTL, context_
 use dispatch::{HealthCache, QueueSnapshot};
 
 pub use forced::LeaseEdit;
+pub use hand::{Handed, HeldProcess};
 pub use lifecycle::Confirm;
 
 /// Runs a unit's health checks. Implemented by [`HealthChecker`]; tests use
@@ -196,6 +198,10 @@ pub struct AcquireRequest {
     /// caller vouches for it, e.g. its own job already has it open. Never
     /// takes a unit from a lease holder.
     pub skip_checks: bool,
+    /// Grant the unit straight to this running process (`--held-by`),
+    /// handed by the caller (spec §13.1). Only for a grant made at once: a
+    /// request that queues is the caller's, as any other.
+    pub held_by: Option<u32>,
 }
 
 /// What a holder is told about what it leases: the resource's description,
@@ -266,6 +272,10 @@ pub struct Grant {
     /// path with nothing at it. Absent from the answer when there is none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// The process the lease was granted to (`--held-by`); absent
+    /// otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held_by: Option<HeldProcess>,
 }
 
 /// The answer to an acquire.
@@ -344,6 +354,14 @@ pub enum BlockedBy {
         lease_id: LeaseId,
         purpose: String,
         ends_at: Option<i64>,
+        /// The command of a process holder; absent for other holders.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        command: Option<String>,
+        /// Held by a running process past its end (`ends_at`): it stays
+        /// until the process exits or the lease is released, so only the
+        /// user or `--override` frees it sooner. Absent otherwise.
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        past_end: bool,
         /// The other held target units; absent when there are none.
         #[serde(skip_serializing_if = "Vec::is_empty")]
         also_held: Vec<HeldUnit>,
@@ -369,6 +387,12 @@ pub struct HeldUnit {
     pub lease_id: LeaseId,
     pub purpose: String,
     pub ends_at: Option<i64>,
+    /// As in [`BlockedBy::Held`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// As in [`BlockedBy::Held`].
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub past_end: bool,
 }
 
 /// A free unit whose last health check failed.
@@ -520,6 +544,12 @@ pub enum SchedulerError {
     /// The lease is not in a state that allows this.
     #[error("the lease {}, which does not allow that", state_in_words(*state))]
     BadState { state: LeaseState },
+    /// A pid that cannot hold a lease.
+    #[error(
+        "pid {pid} cannot hold a lease: it must name a running process other than pid 1 and the \
+         clerk daemon"
+    )]
+    InvalidPid { pid: u32 },
     /// A note is too long.
     #[error(transparent)]
     Text(#[from] TextError),
@@ -542,6 +572,7 @@ impl ErrorCode for SchedulerError {
             SchedulerError::NoUnits => "no_units",
             SchedulerError::BorrowerNotOverrun { .. } => "borrower_not_overrun",
             SchedulerError::BadState { .. } => "bad_state",
+            SchedulerError::InvalidPid { .. } => "invalid_pid",
             SchedulerError::Text(e) => e.code(),
             SchedulerError::Store(e) => e.code(),
         }
@@ -555,6 +586,7 @@ impl ErrorCode for SchedulerError {
             SchedulerError::BorrowerNotOverrun { due_at } => Some(json!({ "due_at": due_at })),
             SchedulerError::ExtendNotLater { ends_at } => Some(json!({ "ends_at": ends_at })),
             SchedulerError::NotYours { holder_kind } => Some(json!({ "holder_kind": holder_kind })),
+            SchedulerError::InvalidPid { pid } => Some(json!({ "pid": pid })),
             _ => None,
         }
     }
@@ -599,13 +631,14 @@ pub struct ResourceStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HistoryHolder {
-    /// The calling agent session (or, for a user, a lease its CLI held).
+    /// The calling agent session (or, for a user, a lease its CLI held as
+    /// a user holder).
     You,
     /// Another agent session of the caller's project.
     ProjectAgent,
     /// An agent session of another project, or of none.
     OtherAgent,
-    /// A CLI process (`clerk run`).
+    /// A process: `clerk run`, or a bench a lease was handed to.
     Process,
     /// The user.
     User,
@@ -697,6 +730,11 @@ pub struct HolderView {
     pub ends_at: Option<i64>,
     /// When the cleanup window ends, while cleaning.
     pub cleanup_deadline: Option<i64>,
+    /// For the user: what the clerk told a process-held lease's holder
+    /// while no handing session was there to hear it (each notice's action,
+    /// oldest first). Absent when there is nothing.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<String>,
 }
 
 /// One queued request in a status report.
@@ -793,25 +831,46 @@ fn health_text(result: HealthResult) -> String {
     }
 }
 
-/// The lease that ends first among the `held` target units, with the other
-/// held units after it; `None` when none is held.
-fn held_blocker(mut held: Vec<(&Unit, LeaseRow)>) -> Option<BlockedBy> {
+/// The command of a process holder of `lease`, and whether it is a
+/// process-held lease past its end at `now`.
+fn process_facts(lease: &LeaseRow, now: i64) -> (Option<String>, bool) {
+    let command = match lease.holder {
+        HolderRef::CliProcess { pid, .. } => liveness::command_name(pid),
+        _ => None,
+    };
+    let past_end = hand::process_held(lease)
+        && lease.state == LeaseState::Held
+        && lease.ends_at.is_some_and(|e| e <= now);
+    (command, past_end)
+}
+
+/// The lease that ends first among the `held` target units at `now`, with
+/// the other held units after it; `None` when none is held.
+fn held_blocker(mut held: Vec<(&Unit, LeaseRow)>, now: i64) -> Option<BlockedBy> {
     held.sort_by_key(|(_, l)| l.ends_at.unwrap_or(i64::MAX));
     let mut held = held.into_iter();
     let (unit, lease) = held.next()?;
+    let (command, past_end) = process_facts(&lease, now);
     Some(BlockedBy::Held {
         unit: unit.id.clone(),
         holder: lease.holder,
         lease_id: lease.id,
         purpose: lease.purpose,
         ends_at: lease.ends_at,
+        command,
+        past_end,
         also_held: held
-            .map(|(unit, lease)| HeldUnit {
-                unit: unit.id.clone(),
-                holder: lease.holder,
-                lease_id: lease.id,
-                purpose: lease.purpose,
-                ends_at: lease.ends_at,
+            .map(|(unit, lease)| {
+                let (command, past_end) = process_facts(&lease, now);
+                HeldUnit {
+                    unit: unit.id.clone(),
+                    holder: lease.holder,
+                    lease_id: lease.id,
+                    purpose: lease.purpose,
+                    ends_at: lease.ends_at,
+                    command,
+                    past_end,
+                }
             })
             .collect(),
     })
@@ -829,6 +888,7 @@ fn blocked_by(
     who: &Caller,
     resource_row: i64,
     pinned: Option<i64>,
+    now: i64,
     checking: impl Fn(i64) -> bool,
 ) -> Result<Option<BlockedBy>, SchedulerError> {
     // Loaded afresh: the acquire's health checks have just been recorded.
@@ -886,7 +946,7 @@ fn blocked_by(
             recheck_ms: u64::try_from(HEALTH_RECHECK_BACKOFF.as_millis()).unwrap_or(u64::MAX),
         }));
     }
-    if let Some(blocker) = held_blocker(held) {
+    if let Some(blocker) = held_blocker(held, now) {
         return Ok(Some(blocker));
     }
     let ending = |l: &LeaseRow| l.ends_at.unwrap_or(i64::MAX);
@@ -922,8 +982,9 @@ fn blocked_by(
 }
 
 /// A lease as [`Scheduler::unit_history`] tells it to `who`. A user's own
-/// CLI processes and user holders are "you"; an agent session is "you" only
-/// for the same session.
+/// user holders are "you"; an agent session is "you" only for the same
+/// session. A process is a process to everyone: it may be a bench an agent
+/// handed a lease to, which a person must not take for its own.
 fn history_lease(who: &Caller, lease: &LeaseRow, purposes_visible: bool) -> HistoryLease {
     let agent_caller = matches!(who.holder, HolderRef::AgentSession { .. });
     let holder = match &lease.holder {
@@ -932,10 +993,8 @@ fn history_lease(who: &Caller, lease: &LeaseRow, purposes_visible: bool) -> Hist
             HistoryHolder::ProjectAgent
         }
         HolderRef::AgentSession { .. } => HistoryHolder::OtherAgent,
-        HolderRef::CliProcess { .. } | HolderRef::User { .. } if !agent_caller => {
-            HistoryHolder::You
-        }
         HolderRef::CliProcess { .. } => HistoryHolder::Process,
+        HolderRef::User { .. } if !agent_caller => HistoryHolder::You,
         HolderRef::User { .. } => HistoryHolder::User,
     };
     let live = lease.state != LeaseState::Ended;
@@ -963,6 +1022,7 @@ fn clerk_actor() -> Caller {
 
 /// Who asks, for how long and why: the common part of an acquire and a
 /// queued request.
+#[derive(Clone, Copy)]
 struct Ask<'a> {
     holder: &'a HolderRef,
     project: Option<&'a ProjectKey>,
@@ -973,6 +1033,9 @@ struct Ask<'a> {
     override_reason: Option<&'a str>,
     /// The queued request being served; `None` for a direct grant.
     request_id: Option<&'a RequestId>,
+    /// Who handed the lease to its process holder; `None` unless granted
+    /// with `--held-by`.
+    handed_by: Option<&'a HolderRef>,
 }
 
 /// A lease just written by [`Scheduler::hand_over`].
@@ -1179,6 +1242,7 @@ impl Scheduler {
                 override_reason: ask.override_reason,
                 dirty: unit.dirty.as_ref(),
                 request_id: ask.request_id,
+                handed_by: ask.handed_by,
             },
         )?;
         if unit.dirty.is_some() {
@@ -1253,6 +1317,7 @@ impl Scheduler {
         };
         let row = inventory_sql::find_visible(tx, who.project.as_ref(), resource_id)?
             .ok_or(SchedulerError::NotFound)?;
+        let process = req.held_by.map(hand::process_holder).transpose()?;
         let mut cache = HealthCache::new();
         self.dispatch_with(tx, &mut cache, self.now())?;
         // Loaded after dispatch, which may remove retiring units or move
@@ -1309,6 +1374,18 @@ impl Scheduler {
             duration_ms: millis(req.duration),
             override_reason: req.override_reason.as_deref(),
             request_id: None,
+            handed_by: None,
+        };
+        // A grant goes straight to the process; it is never interruptible,
+        // as nobody could answer a yield request.
+        let grant_ask = match &process {
+            Some(holder) => Ask {
+                holder,
+                interruptible: false,
+                handed_by: Some(&who.holder),
+                ..ask
+            },
+            None => ask,
         };
         let candidates: Vec<&Unit> = match pinned {
             Some(u) => vec![u],
@@ -1329,7 +1406,7 @@ impl Scheduler {
                     }
                 }
             }
-            return self.grant(tx, who, req, &resource, unit, &ask, &ctx);
+            return self.grant(tx, who, req, &resource, unit, &grant_ask, &ctx);
         }
         // A repeat need not wait: its request stands whatever the check
         // says. An override does, as it may displace a lease for nothing.
@@ -1375,6 +1452,13 @@ impl Scheduler {
                 .collect()
         };
         let handed = self.hand_over(tx, resource, unit, ask, LeaseState::Held)?;
+        let held_by = match (ask.handed_by, ask.holder) {
+            (Some(_), HolderRef::CliProcess { pid, .. }) => Some(HeldProcess {
+                pid: *pid,
+                command: liveness::command_name(*pid).unwrap_or_default(),
+            }),
+            _ => None,
+        };
         audit::record(
             tx,
             self.now(),
@@ -1389,6 +1473,7 @@ impl Scheduler {
                 "dirty": handed.dirty,
                 "skip_checks": req.skip_checks,
                 "warnings": warnings,
+                "held_by": held_by,
             }),
         )?;
         let cancelled_requests = self.cancel_own_requests_for(tx, who, unit.row)?;
@@ -1409,6 +1494,7 @@ impl Scheduler {
             cancelled_requests,
             own_openers,
             warnings,
+            held_by,
         }))
     }
 
@@ -1656,9 +1742,14 @@ impl Scheduler {
         let estimated_wait = self.estimate(tx, queue, row, &eligible)?;
         let mut blocked_by = {
             let book = self.check_book();
-            blocked_by(tx, who, resource.row, pinned.map(|u| u.row), |row| {
-                book.checking(row)
-            })?
+            blocked_by(
+                tx,
+                who,
+                resource.row,
+                pinned.map(|u| u.row),
+                self.now(),
+                |row| book.checking(row),
+            )?
         };
         if let Some(BlockedBy::Unhealthy { units, .. }) = &mut blocked_by {
             self.mark_openers(tx, who, resource, units)?;
@@ -1668,7 +1759,8 @@ impl Scheduler {
 
     /// Name, for `who`, the processes holding open each unit that failed
     /// `not-open`: its own ones, and those of another agent session (whose
-    /// host is running and is the opener or its ancestor).
+    /// host, or a bench it handed a lease to, is running and is the opener
+    /// or its ancestor).
     fn mark_openers(
         &self,
         tx: &Tx,
@@ -1681,11 +1773,20 @@ impl Scheduler {
             HolderRef::AgentSession { session_id } => Some(session_id.as_str()),
             _ => None,
         };
-        let others: Vec<Host> = host_store::hosts(tx)?
+        let mut others: Vec<Host> = host_store::hosts(tx)?
             .into_iter()
             .filter(|(session, _)| Some(session.as_str()) != mine)
             .map(|(_, host)| host)
             .collect();
+        for lease in leases::live_leases(tx)? {
+            if hand::process_held(&lease)
+                && matches!(&lease.handed_by, Some(HolderRef::AgentSession { session_id })
+                    if Some(session_id.as_str()) != mine)
+                && let Some(bench) = hand::as_host(&lease.holder)
+            {
+                others.push(bench);
+            }
+        }
         for blocked in units
             .iter_mut()
             .filter(|u| u.message.starts_with(health::OPEN_BY))
@@ -1710,7 +1811,7 @@ impl Scheduler {
     /// `None` when no unit is eligible, when an eligible unit's group is free
     /// (the request queued only because of health, so no lease end will free
     /// it), when nothing is leased, or when a lease's remaining time is
-    /// unknown (paused).
+    /// unknown (paused, or process-held past its end).
     fn estimate(
         &self,
         tx: &Tx,
@@ -1742,6 +1843,13 @@ impl Scheduler {
         let mut total: i64 = 0;
         for lease in live {
             let remaining = match lease.state {
+                // Past its end, a process-held lease stays until its
+                // process exits: when is unknown.
+                LeaseState::Held
+                    if hand::process_held(&lease) && lease.ends_at.is_none_or(|e| e <= now) =>
+                {
+                    None
+                }
                 LeaseState::Held => lease.ends_at.map(|e| e - now),
                 LeaseState::Offered => Some(lease.duration_ms),
                 LeaseState::Cleaning => lease.cleanup_deadline.map(|d| d - now),
@@ -1844,14 +1952,15 @@ impl Scheduler {
         })
     }
 
-    /// One of the caller's leases, in any state.
+    /// One of the caller's leases, in any state: one it holds, or a
+    /// process-held one it may manage ([`Scheduler::may_manage`]).
     ///
     /// # Errors
     /// [`SchedulerError::NotFound`] for an unknown lease or one the caller
-    /// does not hold (others' leases are not disclosed).
+    /// may not manage (others' leases are not disclosed).
     pub fn get_lease(&self, tx: &Tx, who: &Caller, id: &LeaseId) -> Result<Lease, SchedulerError> {
         let lease = leases::find_lease(tx, id)?.ok_or(SchedulerError::NotFound)?;
-        if lease.holder != who.holder {
+        if !Self::may_manage(who, &lease) {
             return Err(SchedulerError::NotFound);
         }
         Self::lease_view(tx, lease)
@@ -1867,17 +1976,29 @@ impl Scheduler {
         Self::has_waiter(tx, &lease)
     }
 
-    /// The holder of live lease `id`, only when it is a `User` holder: the
-    /// user's CLI acts as that holder on leases it made. Any other holder
-    /// is not disclosed.
+    /// Who the user's CLI, calling as `who`, acts as on live lease `id`:
+    /// the lease's holder when it is a `User` holder (the CLI acts as that
+    /// holder on leases it made), or `who` itself on a process-held lease,
+    /// which the user may manage. Any other holder is not disclosed.
     ///
     /// # Errors
     /// [`SchedulerError::NotFound`] for an unknown or ended lease, or one
-    /// held by anything but a `User` holder.
-    pub fn user_holder(&self, tx: &Tx, id: &LeaseId) -> Result<HolderRef, SchedulerError> {
+    /// held by anything else.
+    pub fn user_holder(
+        &self,
+        tx: &Tx,
+        who: &Caller,
+        id: &LeaseId,
+    ) -> Result<HolderRef, SchedulerError> {
         let lease = leases::find_lease(tx, id)?.ok_or(SchedulerError::NotFound)?;
+        if lease.state == LeaseState::Ended {
+            return Err(SchedulerError::NotFound);
+        }
         match lease.holder {
-            holder @ HolderRef::User { .. } if lease.state != LeaseState::Ended => Ok(holder),
+            holder @ HolderRef::User { .. } => Ok(holder),
+            _ if hand::process_held(&lease) && Self::may_manage(who, &lease) => {
+                Ok(who.holder.clone())
+            }
             _ => Err(SchedulerError::NotFound),
         }
     }
@@ -1909,15 +2030,16 @@ impl Scheduler {
         }
     }
 
-    /// The caller's live leases (oldest first) and queued requests (in
-    /// queue order, with positions).
+    /// The caller's live leases (oldest first), the process-held ones it
+    /// handed among them, and its queued requests (in queue order, with
+    /// positions).
     ///
     /// # Errors
     /// [`SchedulerError::Store`] on storage failure.
     pub fn my_leases(&self, tx: &Tx, who: &Caller) -> Result<MyLeases, SchedulerError> {
         let mut mine = Vec::new();
         for lease in leases::live_leases(tx)? {
-            if lease.holder == who.holder {
+            if lease.holder == who.holder || lease.handed_by.as_ref() == Some(&who.holder) {
                 mine.push(Self::lease_view(tx, lease)?);
             }
         }
@@ -2061,7 +2183,19 @@ impl Scheduler {
                                 .iter()
                                 .find(|u| u.row == lease.unit_row)
                                 .ok_or(StoreError::Corrupt("leases.unit_row"))?;
+                            let notices = if hand::process_held(&lease)
+                                && !matches!(who.holder, HolderRef::AgentSession { .. })
+                            {
+                                notices::unshown(tx, &lease.holder)?
+                                    .into_iter()
+                                    .filter(|n| n.lease_id.as_ref() == Some(&lease.id))
+                                    .map(|n| n.action)
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
                             Occupancy::Held(HolderView {
+                                notices,
                                 holder: lease.holder,
                                 lease_id: lease.id,
                                 state: lease.state,

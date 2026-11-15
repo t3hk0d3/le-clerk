@@ -286,6 +286,7 @@ fn exit_for(code: &str) -> u8 {
         | "settings_empty_field"
         | "settings_zero_port"
         | "extend_not_later"
+        | "invalid_pid"
         | "agent_unidentified"
         | "no_such_directory" => EXIT_USAGE,
         "internal_error" | "database_error" | "corrupt_database" | "migration_error"
@@ -572,6 +573,7 @@ mod tests {
                     "settings_empty_field",
                     "settings_zero_port",
                     "extend_not_later",
+                    "invalid_pid",
                     "no_such_directory",
                 ],
             ),

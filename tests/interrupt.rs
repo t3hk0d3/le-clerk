@@ -60,6 +60,7 @@ fn req(resource: &str, duration: Duration, priority: Priority) -> AcquireRequest
         purpose: format!("{priority:?} job"),
         override_reason: None,
         skip_checks: false,
+        held_by: None,
     }
 }
 

@@ -54,6 +54,14 @@ pub fn start_time(pid: u32) -> Option<u64> {
     read_stat(pid).map(|(_, start)| start)
 }
 
+/// The command name of process `pid` (`/proc/<pid>/comm`), or `None` when
+/// it cannot be read.
+#[must_use]
+pub fn command_name(pid: u32) -> Option<String> {
+    let comm = fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+    Some(comm.trim().to_owned())
+}
+
 /// The start time of the current process, used to build a CLI's
 /// [`HolderRef::CliProcess`]. `None` when `/proc/self/stat` cannot be read
 /// or parsed: the caller must not build a `CliProcess` holder then, since

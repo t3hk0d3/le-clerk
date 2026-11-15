@@ -60,6 +60,7 @@ fn req(resource: &str, priority: Priority, interruptible: bool, purpose: &str) -
         purpose: purpose.into(),
         override_reason: None,
         skip_checks: false,
+        held_by: None,
     }
 }
 

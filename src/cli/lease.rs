@@ -10,10 +10,12 @@
 //! `wait` in an agent session is [`super::wait::agent`].
 //!
 //! Leases of the user's CLI (no agent session) belong to lease-scoped
-//! `User` holders. `attach`, `release` and `extend` act as the holder the
-//! status view names for the lease, and only when it is such a holder: a
-//! lease of an agent session or of another running clerk is not the user's
-//! to touch here (`not_found`, exit 3).
+//! `User` holders. `attach`, `release`, `extend` and `hand` act as the
+//! holder the status view names for the lease, and only when it is such a
+//! holder; on a lease handed to a process (`hand`, `acquire --held-by`) the
+//! user acts as itself, as it may manage one. A lease of an agent session
+//! or of another running clerk is not the user's to touch here
+//! (`not_found`, exit 3).
 
 use std::ffi::OsString;
 use std::fmt::Write as _;
@@ -124,6 +126,11 @@ pub struct AcquireArgs {
     /// (<resource>/<unit>); never takes it from a lease holder; audited.
     #[arg(long)]
     skip_checks: bool,
+    /// Lease it straight to this running process (a bench or container, by
+    /// its host pid), which holds it until it exits. Granted at once or
+    /// not at all: a request that queues is yours, to `clerk hand` later.
+    #[arg(long, value_name = "PID", conflicts_with = "wait")]
+    held_by: Option<u32>,
 }
 
 /// `clerk extend`.
@@ -186,7 +193,16 @@ pub struct WaitArgs {
 
 pub async fn acquire(ctx: &Ctx, args: AcquireArgs) -> anyhow::Result<()> {
     let target = target_arg(&args.target)?;
-    let interactive = std::io::stdin().is_terminal();
+    if args.held_by.is_some() && args.lease.interruptible {
+        return Err(UsageError(
+            "--held-by and --interruptible do not go together: a process cannot answer a yield \
+             request. Drop --interruptible."
+                .to_owned(),
+        )
+        .into());
+    }
+    // A lease for a process is not this command's to hold: no live view.
+    let interactive = std::io::stdin().is_terminal() && args.held_by.is_none();
     // `--wait` holds the request as this process while it waits, so its
     // offer goes to no one else's `clerk wait` and a killed script leaves
     // nothing queued; every lease it ends up holding (granted at once or
@@ -219,6 +235,10 @@ pub async fn acquire(ctx: &Ctx, args: AcquireArgs) -> anyhow::Result<()> {
         // Sent only when set, so a daemon that predates it still serves
         // every other acquire.
         body["skip_checks"] = json!(true);
+    }
+    if let Some(pid) = args.held_by {
+        // Sent only when given, as `skip_checks`.
+        body["held_by"] = json!(pid);
     }
     let client = ctx.client().await?;
     if interactive {
@@ -254,6 +274,10 @@ pub async fn acquire(ctx: &Ctx, args: AcquireArgs) -> anyhow::Result<()> {
     }
     if !args.wait {
         let mut outcome = with_target(outcome, &target);
+        if let Some(pid) = args.held_by {
+            // Queued for the caller: the process gets it by a later hand.
+            outcome["hand_to"] = json!(pid);
+        }
         outcome["next"] = Value::String(queued_next(&outcome));
         let shown = args.target.clone();
         ctx.out.emit(&View::new(outcome, move |v| {
@@ -285,9 +309,12 @@ fn with_target(mut outcome: Value, target: &Value) -> Value {
 /// to withdraw it.
 fn queued_next(outcome: &Value) -> String {
     let request = text(&outcome["request_id"]);
+    let hand = outcome["hand_to"].as_u64().map_or_else(String::new, |pid| {
+        format!(" The request is yours: once you hold the unit, `clerk hand <lease> --pid {pid}`.")
+    });
     format!(
         "When it is offered (`clerk wait` shows the offer with its lease id), `clerk attach \
-         <lease>` claims it; `clerk cancel {request}` withdraws the request."
+         <lease>` claims it; `clerk cancel {request}` withdraws the request.{hand}"
     )
 }
 
@@ -405,6 +432,30 @@ pub async fn release(
             text(&v["lease_id"])
         )
     }))
+}
+
+/// `clerk hand <lease> --pid <pid>`.
+pub async fn hand(ctx: &Ctx, lease: String, pid: u32) -> anyhow::Result<()> {
+    let client = ctx.client().await?;
+    let caller = lease_caller(ctx, &client, &lease).await?;
+    let view = client
+        .call("hand", &caller, json!({ "lease_id": lease, "pid": pid }))
+        .await?;
+    ctx.out.emit(&View::new(view, handed_text))
+}
+
+/// The answer to `clerk hand`, in words.
+fn handed_text(v: &Value) -> String {
+    let mut t = format!(
+        "Handed: lease {} is held by process pid {} now; it lasts while that process runs, and \
+         ends when it exits.",
+        text(&v["lease_id"]),
+        v["holder"]["pid"]
+    );
+    if v["interruptible_turned_off"] == true {
+        t.push_str(" It is no longer interruptible: a process cannot answer a yield request.");
+    }
+    t
 }
 
 pub async fn extend(ctx: &Ctx, args: ExtendArgs) -> anyhow::Result<()> {
@@ -1285,8 +1336,9 @@ async fn user_holders(client: &Client, caller: &Caller) -> anyhow::Result<Vec<Ho
 }
 
 /// Who acts on `lease`: an agent session acts as itself (the daemon checks
-/// it holds the lease); the user acts as the lease's `User` holder, which
-/// the daemon names for live user leases only.
+/// it may manage the lease); the user acts as the lease's `User` holder,
+/// or as itself on a process-held lease, as the daemon names it for live
+/// leases of those kinds only.
 ///
 /// # Errors
 /// `not_found` when the user has no live lease of that id.
@@ -1512,6 +1564,25 @@ fn outcome_text(v: &Value, target: &str) -> String {
     }
 }
 
+/// A unit held by a running process past its lease's end: it does not end
+/// on its own.
+fn held_past_end_text(b: &Value, now: i64) -> String {
+    format!(
+        "{} is held by a running process (pid {}, {}{}), past its end since {}: it stays until \
+         the process exits or the lease is released; ask the user, or --override.",
+        text(&b["unit"]),
+        b["holder"]["pid"],
+        text(&b["command"]),
+        b["purpose"]
+            .as_str()
+            .filter(|p| !p.is_empty())
+            .map_or_else(String::new, |p| format!(", {}", render::quoted(p))),
+        b["ends_at"]
+            .as_i64()
+            .map_or_else(|| "?".to_owned(), |at| render::when(at, now))
+    )
+}
+
 /// What keeps a queued request from a unit, in one sentence.
 fn blocked_text(b: &Value, style: Style) -> Option<String> {
     let now = SystemClock.now_ms();
@@ -1564,6 +1635,7 @@ fn blocked_text(b: &Value, style: Style) -> Option<String> {
                 }
             ))
         }
+        "held" if b["past_end"] == true => Some(held_past_end_text(b, now)),
         "held" => {
             let first = format!(
                 "{} is held by {}{}{}.",
