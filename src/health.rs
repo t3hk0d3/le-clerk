@@ -22,10 +22,12 @@ use bytes::Bytes;
 use http_body_util::Empty;
 use hyper::Request;
 use hyper_util::rt::TokioIo;
+use serde::Serialize;
 use tokio::runtime::{Handle, Runtime};
 use tokio::task::JoinHandle;
 
-use crate::model::{BuiltinCheck, Check, HealthSpec, ResourceId, UnitId, UnitSettings};
+use crate::model::{BuiltinCheck, Check, HealthSpec, Host, ResourceId, UnitId, UnitSettings};
+use crate::scheduler::liveness;
 
 /// Longest stderr excerpt kept from a failing custom command.
 const STDERR_LIMIT: usize = 1024;
@@ -130,6 +132,32 @@ fn unhealthy(reason: impl Into<String>) -> HealthResult {
     HealthResult::Unhealthy(reason.into())
 }
 
+/// Who a check runs for: what decides whether a process holding a device
+/// open is the requester's own.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct HealthContext {
+    /// The requesting agent's host, its Claude Code process; `None` for a
+    /// request that has none (a person's).
+    pub host: Option<Host>,
+}
+
+/// A process holding a device open.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Opener {
+    pub pid: u32,
+    /// Its command name (`/proc/<pid>/comm`).
+    pub command: String,
+    /// It is the requesting agent's host or descends from it.
+    pub own: bool,
+}
+
+/// Whether running `spec` looks at who has a device open, so that its
+/// result depends on the [`HealthContext`].
+#[must_use]
+pub fn reads_openers(spec: &HealthSpec) -> bool {
+    spec.checks.contains(&Check::Builtin(BuiltinCheck::NotOpen))
+}
+
 /// Runs health checks with a per-check timeout.
 #[derive(Debug, Clone, Copy)]
 pub struct HealthChecker {
@@ -160,7 +188,7 @@ impl HealthChecker {
     /// [`HealthChecker::check_unit`] when the ids are known.
     #[must_use]
     pub fn check(&self, spec: &HealthSpec, settings: &UnitSettings) -> HealthResult {
-        self.run(spec, None, settings)
+        self.run(spec, None, settings, &HealthContext::default())
     }
 
     /// Like [`HealthChecker::check`], also exporting `CLERK_RESOURCE` and
@@ -176,7 +204,25 @@ impl HealthChecker {
         unit: &UnitId,
         settings: &UnitSettings,
     ) -> HealthResult {
-        self.run(spec, Some(Ids { resource, unit }), settings)
+        self.check_unit_for(spec, resource, unit, settings, &HealthContext::default())
+    }
+
+    /// Like [`HealthChecker::check_unit`], for a request from `ctx`: a
+    /// `not-open` check passes when every process holding the device open
+    /// is the requesting agent's own.
+    ///
+    /// # Panics
+    /// As [`HealthChecker::check`]: not callable from inside a tokio runtime.
+    #[must_use]
+    pub fn check_unit_for(
+        &self,
+        spec: &HealthSpec,
+        resource: &ResourceId,
+        unit: &UnitId,
+        settings: &UnitSettings,
+        ctx: &HealthContext,
+    ) -> HealthResult {
+        self.run(spec, Some(Ids { resource, unit }), settings, ctx)
     }
 
     fn run(
@@ -184,10 +230,11 @@ impl HealthChecker {
         spec: &HealthSpec,
         ids: Option<Ids<'_>>,
         settings: &UnitSettings,
+        ctx: &HealthContext,
     ) -> HealthResult {
         for check in &spec.checks {
             let result = match check {
-                Check::Builtin(b) => self.builtin(*b, settings),
+                Check::Builtin(b) => self.builtin(*b, settings, ctx),
                 Check::Custom { command } => self.custom(command, ids, settings),
             };
             if result != HealthResult::Healthy {
@@ -197,12 +244,17 @@ impl HealthChecker {
         HealthResult::Healthy
     }
 
-    fn builtin(&self, check: BuiltinCheck, settings: &UnitSettings) -> HealthResult {
+    fn builtin(
+        &self,
+        check: BuiltinCheck,
+        settings: &UnitSettings,
+        ctx: &HealthContext,
+    ) -> HealthResult {
         match (check, settings) {
             (BuiltinCheck::None, _) => HealthResult::Healthy,
             (BuiltinCheck::Exists, UnitSettings::Device { path }) => exists(path),
             (BuiltinCheck::Accessible, UnitSettings::Device { path }) => accessible(path),
-            (BuiltinCheck::NotOpen, UnitSettings::Device { path }) => not_open(path),
+            (BuiltinCheck::NotOpen, UnitSettings::Device { path }) => not_open(path, ctx),
             (BuiltinCheck::TcpConnect, UnitSettings::Service { host, port, .. }) => {
                 self.tcp_connect(host, *port)
             }
@@ -376,6 +428,9 @@ fn kill_group(child: &Child) {
 /// The message of a failed `exists` check: the device is not there.
 pub const PATH_MISSING: &str = "path missing";
 
+/// How the message of a failed `not-open` check starts.
+pub const OPEN_BY: &str = "open by ";
+
 /// True when something exists at `path` (following symlinks).
 #[must_use]
 pub fn path_exists(path: &Path) -> bool {
@@ -405,44 +460,115 @@ fn accessible(path: &Path) -> HealthResult {
     }
 }
 
-/// Scan `/proc/*/fd/*` for another process holding `path` open.
-fn not_open(path: &Path) -> HealthResult {
-    let Ok(target) = fs::metadata(path) else {
-        // Nothing to hold open.
-        return HealthResult::Healthy;
-    };
-    let is_device = target.file_type().is_char_device() || target.file_type().is_block_device();
-    let Ok(procs) = fs::read_dir("/proc") else {
+/// Fails when a process other than the requester's own holds `path` open,
+/// naming every opener (and which the requester's session started).
+fn not_open(path: &Path, ctx: &HealthContext) -> HealthResult {
+    let Ok(openers) = openers(path, ctx) else {
         return unhealthy("cannot scan /proc");
     };
-    let own = std::process::id();
-    for proc in procs.flatten() {
+    if openers.iter().all(|o| o.own) {
+        return HealthResult::Healthy;
+    }
+    let named: Vec<String> = openers
+        .iter()
+        .map(|o| {
+            let started = if o.own {
+                ", started by this session"
+            } else {
+                ""
+            };
+            format!("pid {} ({}{started})", o.pid, o.command)
+        })
+        .collect();
+    unhealthy(format!("{OPEN_BY}{}", named.join(", ")))
+}
+
+/// The processes holding `path` open, found by scanning `/proc/*/fd/*`, in
+/// pid order. This process is never one. Each is `own` when the requester
+/// in `ctx` has a host that is running (same pid, start time and boot) and
+/// the opener is that host or descends from it. Other users' processes
+/// whose fds cannot be read are not seen; nothing at `path` has no openers.
+///
+/// # Errors
+/// [`io::Error`] when `/proc` cannot be listed.
+pub fn openers(path: &Path, ctx: &HealthContext) -> io::Result<Vec<Opener>> {
+    let Ok(target) = fs::metadata(path) else {
+        // Nothing to hold open.
+        return Ok(Vec::new());
+    };
+    let is_device = target.file_type().is_char_device() || target.file_type().is_block_device();
+    let host = ctx.host.as_ref().filter(|h| liveness::host_alive(h));
+    let this = std::process::id();
+    let mut found = Vec::new();
+    for proc in fs::read_dir("/proc")?.flatten() {
         let name = proc.file_name();
         let Some(pid) = name.to_str().and_then(|n| n.parse::<u32>().ok()) else {
             continue;
         };
-        if pid == own {
+        if pid == this {
             continue;
         }
         // Other users' fd directories are unreadable: skip silently.
         let Ok(fds) = fs::read_dir(proc.path().join("fd")) else {
             continue;
         };
-        for fd in fds.flatten() {
-            let Ok(meta) = fs::metadata(fd.path()) else {
-                continue;
-            };
-            let same_file = meta.dev() == target.dev() && meta.ino() == target.ino();
-            let same_device = is_device
-                && (meta.file_type().is_char_device() || meta.file_type().is_block_device())
-                && meta.rdev() == target.rdev();
-            if same_file || same_device {
-                let comm = fs::read_to_string(proc.path().join("comm")).unwrap_or_default();
-                return unhealthy(format!("open by pid {pid} ({})", comm.trim()));
-            }
+        let holds = fds.flatten().any(|fd| {
+            fs::metadata(fd.path()).is_ok_and(|meta| {
+                let same_file = meta.dev() == target.dev() && meta.ino() == target.ino();
+                let same_device = is_device
+                    && (meta.file_type().is_char_device() || meta.file_type().is_block_device())
+                    && meta.rdev() == target.rdev();
+                same_file || same_device
+            })
+        });
+        if holds {
+            let comm = fs::read_to_string(proc.path().join("comm")).unwrap_or_default();
+            found.push(Opener {
+                pid,
+                command: comm.trim().to_owned(),
+                own: host.is_some_and(|h| descends(pid, h.pid, parent_of)),
+            });
         }
     }
-    HealthResult::Healthy
+    found.sort_by_key(|o| o.pid);
+    Ok(found)
+}
+
+/// Most parent links followed before a walk gives up: no real process tree
+/// is this deep, so only a loop (pids reused mid-walk) gets there.
+const MAX_ANCESTRY: usize = 4096;
+
+/// Whether `pid` is `host_pid` or descends from it, following `parent`
+/// links up to pid 1. A link that cannot be read (another user's process,
+/// one gone mid-walk) ends the walk: not a descendant.
+fn descends(pid: u32, host_pid: u32, parent: impl Fn(u32) -> Option<u32>) -> bool {
+    let mut current = pid;
+    for _ in 0..MAX_ANCESTRY {
+        if current == host_pid {
+            return true;
+        }
+        if current <= 1 {
+            return false;
+        }
+        match parent(current) {
+            Some(next) => current = next,
+            None => return false,
+        }
+    }
+    false
+}
+
+/// The parent pid of process `pid` (field 4 of `/proc/<pid>/stat`).
+fn parent_of(pid: u32) -> Option<u32> {
+    parent_from_stat(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+}
+
+/// The parent pid in the text of a `/proc/<pid>/stat` file. The command
+/// name (field 2) is in parentheses and may itself contain spaces and `)`,
+/// so the fields are read after the last `)`.
+fn parent_from_stat(stat: &str) -> Option<u32> {
+    let rest = &stat[stat.rfind(')')? + 1..];
+    rest.split_whitespace().nth(1)?.parse().ok()
 }
 
 fn port_free(host: &str, port: u16) -> HealthResult {
@@ -534,6 +660,49 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
+    }
+
+    /// Parent links as `(child, parent)` pairs; any other pid's
+    /// `/proc/<pid>/stat` cannot be read.
+    fn links(pairs: &[(u32, u32)]) -> impl Fn(u32) -> Option<u32> + '_ {
+        move |pid| pairs.iter().find(|(c, _)| *c == pid).map(|(_, p)| *p)
+    }
+
+    #[test]
+    fn a_descendant_of_the_host_descends_from_it() {
+        assert!(descends(30, 10, links(&[(30, 20), (20, 10), (10, 1)])));
+    }
+
+    #[test]
+    fn the_host_itself_counts_as_descending() {
+        assert!(descends(10, 10, links(&[])));
+    }
+
+    #[test]
+    fn a_chain_reaching_pid_1_without_the_host_does_not_descend() {
+        assert!(!descends(30, 10, links(&[(30, 20), (20, 1)])));
+    }
+
+    /// Another user's process, or one gone mid-walk: someone else's.
+    #[test]
+    fn an_unreadable_step_does_not_descend() {
+        assert!(!descends(30, 10, links(&[(30, 20)])));
+    }
+
+    #[test]
+    fn an_unreadable_opener_does_not_descend() {
+        assert!(!descends(30, 10, links(&[])));
+    }
+
+    #[test]
+    fn a_parent_loop_does_not_descend() {
+        assert!(!descends(30, 10, links(&[(30, 20), (20, 30)])));
+    }
+
+    #[test]
+    fn parent_is_read_after_a_command_with_spaces_and_parens() {
+        assert_eq!(parent_from_stat("42 (a) (b c) 7) S 17 42 42 0"), Some(17));
+        assert_eq!(parent_from_stat("42 (sleep) S"), None);
     }
 
     #[test]

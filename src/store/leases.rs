@@ -899,6 +899,18 @@ pub fn set_request_holder(tx: &Tx, row: i64, holder: &HolderRef) -> Result<(), S
     Ok(())
 }
 
+/// Let a queued request's unit be offered without its health checks.
+///
+/// # Errors
+/// [`StoreError`] on SQL failure.
+pub fn set_request_skip_checks(tx: &Tx, row: i64) -> Result<(), StoreError> {
+    tx.conn().execute(
+        "UPDATE requests SET skip_checks = 1 WHERE row_id = ?1",
+        [row],
+    )?;
+    Ok(())
+}
+
 /// Live leases whose unit or resource row does not exist (possible only in
 /// a damaged database: foreign keys normally cascade), by row.
 ///

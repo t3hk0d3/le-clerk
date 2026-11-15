@@ -304,6 +304,44 @@ fn strings(list: &Value, key: &str) -> Vec<String> {
         .collect()
 }
 
+/// A process keeping `path` open that does not descend from this test
+/// process, so that no agent session of these tests (whose `CLAUDE_PID` is
+/// this process) counts it as its own: a shell starts it in the background
+/// and exits, and it is re-parented. Killed on drop.
+struct Orphan(u32);
+
+impl Orphan {
+    fn open(path: &Path) -> Self {
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("exec 3<\"$1\"; sleep 300 >/dev/null 2>&1 & echo $!")
+            .arg("sh")
+            .arg(path)
+            .output()
+            .unwrap();
+        let pid: u32 = String::from_utf8(out.stdout)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let deadline = Instant::now() + PATIENCE;
+        while fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|c| c.trim() != "sleep") {
+            assert!(Instant::now() < deadline, "the opener never ran sleep");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Self(pid)
+    }
+}
+
+impl Drop for Orphan {
+    fn drop(&mut self) {
+        // SAFETY: `kill` has no memory-safety preconditions.
+        unsafe {
+            libc::kill(libc::pid_t::try_from(self.0).unwrap(), libc::SIGKILL);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Behaviour
 // ---------------------------------------------------------------------------
@@ -6008,35 +6046,20 @@ mod cli {
     mod skip_checks {
         use super::*;
 
-        /// A device resource `dev` with unit `u1` at a file `holder` keeps
-        /// open (default health: exists and not open); the holder process.
-        fn busy_device(env: &Env) -> std::process::Child {
+        /// A device resource `dev` with unit `u1` at a file a process
+        /// elsewhere keeps open (default health: exists and not open).
+        fn busy_device(env: &Env) -> Orphan {
             let path = env.home().join("tty-u1");
             fs::write(&path, b"").unwrap();
             env.ok(&["resource", "create", "dev", "--type", "device"]);
             env.ok(&["unit", "add", "dev", "u1", "--path", path.to_str().unwrap()]);
-            let child = std::process::Command::new("sh")
-                .arg("-c")
-                .arg("exec 3<\"$0\"; exec sleep 300")
-                .arg(&path)
-                .spawn()
-                .unwrap();
-            std::thread::sleep(Duration::from_millis(300));
-            child
-        }
-
-        struct Kill(std::process::Child);
-        impl Drop for Kill {
-            fn drop(&mut self) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
-            }
+            Orphan::open(&path)
         }
 
         #[test]
         fn on_a_unit_open_by_a_process_a_normal_acquire_queues() {
             let env = Env::new();
-            let _busy = Kill(busy_device(&env));
+            let _busy = busy_device(&env);
             env.cmd()
                 .args(["acquire", "dev/u1", "--for", "10m"])
                 .assert()
@@ -6046,7 +6069,7 @@ mod cli {
         #[test]
         fn grants_the_unit_without_running_its_health_checks() {
             let env = Env::new();
-            let _busy = Kill(busy_device(&env));
+            let _busy = busy_device(&env);
             let body = env.ok(&["acquire", "dev/u1", "--for", "10m", "--skip-checks"]);
             assert_eq!(body["outcome"], "granted", "{body}");
         }
@@ -6054,7 +6077,7 @@ mod cli {
         #[test]
         fn is_recorded_in_the_audit_log() {
             let env = Env::new();
-            let _busy = Kill(busy_device(&env));
+            let _busy = busy_device(&env);
             env.ok(&["acquire", "dev/u1", "--for", "10m", "--skip-checks"]);
             let log = env.ok(&["log", "--action", "granted", "--limit", "1"]);
             assert_eq!(log[0]["detail"]["skip_checks"], true, "{log}");
@@ -6065,7 +6088,7 @@ mod cli {
         #[test]
         fn a_queued_agent_blocked_by_a_health_check_is_told_about_skip_checks() {
             let env = Env::new();
-            let _busy = Kill(busy_device(&env));
+            let _busy = busy_device(&env);
             let dir = env.dir("alpha");
             let out = env
                 .agent("sess-1", &dir)
@@ -6083,7 +6106,7 @@ mod cli {
         #[test]
         fn on_a_whole_resource_is_refused() {
             let env = Env::new();
-            let _busy = Kill(busy_device(&env));
+            let _busy = busy_device(&env);
             let error = error_of(
                 env.cmd()
                     .args(["acquire", "dev", "--for", "10m", "--skip-checks"]),
@@ -6098,7 +6121,7 @@ mod cli {
         #[test]
         fn never_takes_a_unit_from_its_lease_holder_and_skips_the_checks_when_offered() {
             let env = Env::new();
-            let _busy = Kill(busy_device(&env));
+            let _busy = busy_device(&env);
             let theirs = env
                 .rpc(
                     "acquire",
@@ -6122,6 +6145,144 @@ mod cli {
             .unwrap();
             let occupancy = unit_status(&env)["occupancy"].clone();
             assert_eq!(occupancy["state"], "offered", "{occupancy}");
+        }
+    }
+
+    /// Spec §13.3: an agent's own processes do not block it.
+    mod own_processes {
+        use super::*;
+
+        /// A device resource `dev` whose unit `u1` is at a file; its path.
+        fn device(env: &Env) -> PathBuf {
+            let path = env.home().join("tty-u1");
+            fs::write(&path, b"").unwrap();
+            env.ok(&["resource", "create", "dev", "--type", "device"]);
+            env.ok(&["unit", "add", "dev", "u1", "--path", path.to_str().unwrap()]);
+            path
+        }
+
+        /// A child of this test process, the agents' host, keeping `path`
+        /// open as `sleep`; killed on drop.
+        struct OwnOpener(std::process::Child);
+
+        impl OwnOpener {
+            fn open(path: &Path) -> Self {
+                let child = std::process::Command::new("sh")
+                    .arg("-c")
+                    .arg("exec 3<\"$1\"; exec sleep 300")
+                    .arg("sh")
+                    .arg(path)
+                    .spawn()
+                    .unwrap();
+                let pid = child.id();
+                let deadline = Instant::now() + PATIENCE;
+                while !fs::read_to_string(format!("/proc/{pid}/comm"))
+                    .is_ok_and(|c| c.trim() == "sleep")
+                {
+                    assert!(Instant::now() < deadline, "the opener never ran sleep");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Self(child)
+            }
+        }
+
+        impl Drop for OwnOpener {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        mod on_a_unit_open_by_the_agents_own_process {
+            use super::*;
+
+            fn acquired(env: &Env) -> (Value, u32) {
+                let path = device(env);
+                let opener = OwnOpener::open(&path);
+                let dir = env.dir("alpha");
+                let body = json_of(
+                    env.agent("sess-1", &dir)
+                        .args(["acquire", "dev/u1", "--for", "10m"]),
+                );
+                (body, opener.0.id())
+            }
+
+            #[test]
+            fn grants_it() {
+                let env = Env::new();
+                let (body, _) = acquired(&env);
+                assert_eq!(body["outcome"], "granted", "{body}");
+            }
+
+            #[test]
+            fn the_grant_names_the_process_as_the_agents_own() {
+                let env = Env::new();
+                let (body, pid) = acquired(&env);
+                assert_eq!(
+                    body["own_openers"],
+                    json!([{"pid": pid, "command": "sleep", "own": true}]),
+                    "{body}"
+                );
+                let summary = body["summary"].to_string();
+                assert!(summary.contains("your own process"), "{summary}");
+                assert!(summary.contains(&format!("pid {pid} (sleep)")), "{summary}");
+            }
+        }
+
+        mod on_a_unit_open_by_a_process_elsewhere {
+            use super::*;
+
+            fn queued(env: &Env) -> (Value, Orphan) {
+                let path = device(env);
+                let opener = Orphan::open(&path);
+                let dir = env.dir("alpha");
+                let out = env
+                    .agent("sess-1", &dir)
+                    .args(["acquire", "dev/u1", "--for", "10m"])
+                    .output()
+                    .unwrap();
+                assert_eq!(out.status.code(), Some(6), "{out:?}");
+                (serde_json::from_slice(&out.stdout).unwrap(), opener)
+            }
+
+            #[test]
+            fn blocked_by_names_its_pid_and_command() {
+                let env = Env::new();
+                let (body, opener) = queued(&env);
+                assert_eq!(
+                    body["blocked_by"]["units"][0]["message"],
+                    format!("open by pid {} (sleep)", opener.0),
+                    "{body}"
+                );
+            }
+
+            #[test]
+            fn next_says_to_run_the_same_acquire_with_skip_checks_if_it_is_yours() {
+                let env = Env::new();
+                let (body, _opener) = queued(&env);
+                let next = body["next"].as_str().unwrap();
+                assert!(next.contains("a bench or container you started"), "{next}");
+                assert!(
+                    next.contains("run the same `clerk acquire` with `--skip-checks`"),
+                    "{next}"
+                );
+            }
+
+            #[test]
+            fn next_says_override_does_not_help() {
+                let env = Env::new();
+                let (body, _opener) = queued(&env);
+                let next = body["next"].as_str().unwrap();
+                assert!(next.contains("`--override` does not help"), "{next}");
+            }
+
+            #[test]
+            fn next_does_not_say_to_cancel_first() {
+                let env = Env::new();
+                let (body, _opener) = queued(&env);
+                let next = body["next"].as_str().unwrap();
+                assert!(!next.contains("cancel and"), "{next}");
+            }
         }
     }
 
@@ -7617,8 +7778,9 @@ mod cli {
         }
 
         /// A device resource `dev` whose unit `u1` is at a file a process
-        /// keeps open (health: exists and not open), so it reads unhealthy.
-        struct OpenDevice(std::process::Child);
+        /// elsewhere keeps open (health: exists and not open), so it reads
+        /// unhealthy.
+        struct OpenDevice(#[allow(dead_code)] Orphan);
 
         impl OpenDevice {
             fn new(env: &Env) -> Self {
@@ -7626,27 +7788,7 @@ mod cli {
                 fs::write(&path, b"").unwrap();
                 env.ok(&["resource", "create", "dev", "--type", "device"]);
                 env.ok(&["unit", "add", "dev", "u1", "--path", path.to_str().unwrap()]);
-                let opened = env.home().join("opened");
-                let child = std::process::Command::new("sh")
-                    .arg("-c")
-                    .arg("exec 3<\"$0\"; : > \"$1\"; exec sleep 300")
-                    .arg(&path)
-                    .arg(&opened)
-                    .spawn()
-                    .unwrap();
-                let deadline = Instant::now() + PATIENCE;
-                while !opened.exists() {
-                    assert!(Instant::now() < deadline, "the device was never opened");
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                Self(child)
-            }
-        }
-
-        impl Drop for OpenDevice {
-            fn drop(&mut self) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
+                Self(Orphan::open(&path))
             }
         }
 
@@ -7964,22 +8106,40 @@ mod cli {
             mod skip_checks_on_a_device_unit_whose_path_is_missing {
                 use super::*;
 
-                #[test]
-                fn refuses_with_device_absent() {
-                    let env = Env::new();
-                    absent_device(&env);
+                fn granted(env: &Env) -> Value {
+                    absent_device(env);
                     let dir = env.dir("alpha");
-                    let error = error_of(
-                        env.agent("sess-1", &dir).args([
-                            "acquire",
-                            "dev/u1",
-                            "--for",
-                            "10m",
-                            "--skip-checks",
-                        ]),
-                        4,
+                    json_of(env.agent("sess-1", &dir).args([
+                        "acquire",
+                        "dev/u1",
+                        "--for",
+                        "10m",
+                        "--skip-checks",
+                    ]))
+                }
+
+                #[test]
+                fn grants_with_the_warning() {
+                    let env = Env::new();
+                    let body = granted(&env);
+                    assert_eq!(body["outcome"], "granted", "{body}");
+                    let path = env.home().join("no-such-tty");
+                    assert_eq!(
+                        body["warnings"],
+                        json!([format!(
+                            "not present at {}; reach it another way",
+                            path.display()
+                        )]),
+                        "{body}"
                     );
-                    assert_eq!(error["code"], "device_absent", "{error}");
+                }
+
+                #[test]
+                fn the_summary_tells_the_warning() {
+                    let env = Env::new();
+                    let body = granted(&env);
+                    let summary = body["summary"].to_string();
+                    assert!(summary.contains("reach it another way"), "{summary}");
                 }
             }
         }

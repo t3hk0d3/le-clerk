@@ -3,7 +3,7 @@
 //! and `next` (the step the clerk expects). Errors end their message with
 //! the next step instead.
 
-use leclerk::health::PATH_MISSING;
+use leclerk::health::{OPEN_BY, PATH_MISSING};
 use leclerk::model::{
     DESCRIPTION_MAX_CHARS, NOTE_MAX_CHARS, TAG_MAX_CHARS, TAGS_MAX, USAGE_MAX_BYTES,
 };
@@ -189,8 +189,8 @@ fn queued(v: &Value) -> (Vec<String>, String) {
     )];
     if v["existing"] == true {
         summary.push(
-            "It stays as first asked, with no second request; `clerk cancel` it first to \
-             change it."
+            "It keeps its place, with no second request; a repeat with `--skip-checks` lets it \
+             past the health checks, and `clerk cancel` it first to change anything else."
                 .to_owned(),
         );
     }
@@ -247,25 +247,31 @@ fn run_queued(v: &Value) -> (Vec<String>, String) {
     (summary, next)
 }
 
-/// Whether a failed `exists` check is among what blocks a queued request.
-fn device_absent(v: &Value) -> bool {
+/// Whether a failed health check whose message satisfies `failed` is
+/// among what blocks a queued request.
+fn blocked_by_check(v: &Value, failed: impl Fn(&str) -> bool) -> bool {
     v["blocked_by"]["kind"] == "unhealthy"
         && v["blocked_by"]["units"]
             .as_array()
-            .is_some_and(|u| u.iter().any(|x| x["message"] == PATH_MISSING))
+            .is_some_and(|u| u.iter().any(|x| x["message"].as_str().is_some_and(&failed)))
 }
 
 /// For a request a failed health check blocks: how to get past it when the
-/// caller's own job is what the check sees (`--override` does not), or, for
-/// a device that is not there, who can.
+/// caller's own job is what the check sees (`--override` does not; a repeat
+/// with `--skip-checks` upgrades the request in place), or, for a device
+/// that is not there, who can.
 fn unhealthy_hint(v: &Value) -> &'static str {
-    if device_absent(v) {
+    if blocked_by_check(v, |m| m == PATH_MISSING) {
         " The device is absent (path missing), so waiting will not help: tell the user \
          (unplugged?) or fix the unit's --path with `clerk unit update`."
+    } else if blocked_by_check(v, |m| m.starts_with(OPEN_BY)) {
+        " The unit is open by another process (see blocked_by): if it is yours (a bench or \
+         container you started), run the same `clerk acquire` with `--skip-checks`; \
+         `--override` does not help. Otherwise wait: it is re-checked."
     } else if v["blocked_by"]["kind"] == "unhealthy" {
-        " The unit fails its health check (see blocked_by), which --override does not get \
-         past: if it is your own running job that holds it, cancel and `clerk acquire \
-         <resource>/<unit> --skip-checks`; otherwise wait, it is re-checked."
+        " The unit fails its health check (see blocked_by), which `--override` does not get \
+         past: if it is your own running job that holds it, run the same `clerk acquire` with \
+         `--skip-checks`; otherwise wait, it is re-checked."
     } else {
         ""
     }
@@ -324,6 +330,21 @@ fn granted_summary(v: &Value, lease: &str) -> Vec<String> {
             "Your other queued request(s) for this unit are cancelled: {}.",
             ids.join(", ")
         ));
+    }
+    if let Some(openers) = v["own_openers"].as_array().filter(|o| !o.is_empty()) {
+        let named: Vec<String> = openers
+            .iter()
+            .map(|o| format!("pid {} ({})", o["pid"], s(o, "command")))
+            .collect();
+        summary.push(format!(
+            "The unit is open by your own process: {}; it did not block you.",
+            named.join(", ")
+        ));
+    }
+    for warning in v["warnings"].as_array().into_iter().flatten() {
+        if let Some(w) = warning.as_str() {
+            summary.push(format!("Warning: the device is {w}."));
+        }
     }
     summary
 }

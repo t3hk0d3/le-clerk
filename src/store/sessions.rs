@@ -1,5 +1,7 @@
 //! Persisted agent-session hosts (`agent_hosts`).
 
+use rusqlite::OptionalExtension;
+
 use crate::model::Host;
 use crate::store::{StoreError, Tx};
 
@@ -55,6 +57,29 @@ pub fn forget(tx: &Tx, session_id: &str) -> Result<(), StoreError> {
         [session_id],
     )?;
     Ok(())
+}
+
+/// The host that most recently started running `session_id`, if any.
+///
+/// # Errors
+/// [`StoreError`] on SQL failure.
+pub fn current_host(tx: &Tx, session_id: &str) -> Result<Option<Host>, StoreError> {
+    let host = tx
+        .conn()
+        .query_row(
+            "SELECT pid, start_time, boot_id FROM agent_hosts WHERE session_id = ?1 \
+             ORDER BY last_seen DESC, rowid DESC LIMIT 1",
+            [session_id],
+            |r| {
+                Ok(Host {
+                    pid: r.get(0)?,
+                    start_time: u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
+                    boot_id: r.get(2)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(host)
 }
 
 /// Every (session, host) pair recorded.

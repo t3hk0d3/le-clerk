@@ -8,10 +8,10 @@ use std::time::Duration;
 
 use leclerk::clock::ManualClock;
 use leclerk::config::Config;
-use leclerk::health::HealthResult;
+use leclerk::health::{HealthContext, HealthResult};
 use leclerk::inventory::{Inventory, NewResource, NewUnit, ResourcePatch, UnitPatch, View};
 use leclerk::model::{
-    Caller, DirtyInfo, DirtyReason, HealthSpec, HolderRef, LeaseId, LeaseState, Priority,
+    Caller, DirtyInfo, DirtyReason, HealthSpec, HolderRef, Host, LeaseId, LeaseState, Priority,
     ProjectKey, RequestId, ResourceId, ResourceType, Scope, Tag, TagSet, UnitId, UnitSettings,
 };
 use leclerk::scheduler::{
@@ -79,6 +79,13 @@ struct StubProbe {
     calls: Mutex<Vec<String>>,
     /// Report every spec as blocking, so checks go through the check jobs.
     blocking: AtomicBool,
+    /// The context of every check run, in order.
+    contexts: Mutex<Vec<HealthContext>>,
+    /// Checks for a request from this host pass, whatever `unhealthy` says
+    /// (the unit is open by its own process).
+    passes_for: Mutex<Option<Host>>,
+    /// Every device path is missing, and this is it.
+    absent: Mutex<Option<PathBuf>>,
 }
 
 impl StubProbe {
@@ -113,6 +120,26 @@ impl HealthProbe for StubProbe {
 
     fn blocks(&self, _spec: &HealthSpec) -> bool {
         self.blocking.load(Ordering::SeqCst)
+    }
+
+    fn check_for(
+        &self,
+        spec: &HealthSpec,
+        resource: &ResourceId,
+        unit: &UnitId,
+        settings: &UnitSettings,
+        ctx: &HealthContext,
+    ) -> HealthResult {
+        self.contexts.lock().unwrap().push(ctx.clone());
+        let result = self.check(spec, resource, unit, settings);
+        if ctx.host.is_some() && *self.passes_for.lock().unwrap() == ctx.host {
+            return HealthResult::Healthy;
+        }
+        result
+    }
+
+    fn absent_path(&self, _settings: &UnitSettings) -> Option<PathBuf> {
+        self.absent.lock().unwrap().clone()
     }
 }
 
@@ -1871,9 +1898,13 @@ mod dispatch {
         /// Run `jobs` the way the pool does, report them and dispatch.
         fn finish(&mut self, jobs: Vec<CheckJob>) {
             for job in jobs {
-                let result = self
-                    .probe
-                    .check(&job.spec, &job.resource, &job.unit, &job.settings);
+                let result = self.probe.check_for(
+                    &job.spec,
+                    &job.resource,
+                    &job.unit,
+                    &job.settings,
+                    &job.context,
+                );
                 let sched = &self.sched;
                 self.store
                     .tx(|tx| sched.check_done(tx, job.ticket, result))
@@ -2628,6 +2659,319 @@ mod scheduler_leases {
                 let mine = f.store.tx(|tx| f.sched.my_leases(tx, &a)).unwrap();
                 assert_eq!(tag_names(&mine.leases[0].resource_tags), ["esp32"]);
             }
+        }
+    }
+}
+
+/// Spec §13.3: a repeat acquire with `--skip-checks` upgrades the request.
+mod acquire_repeat_with_skip_checks {
+    use super::*;
+
+    /// `x` holds `board/u1`; `a`, then `b`, queue for it. Returns `x`'s
+    /// lease and `a`'s request.
+    fn queued_behind_x() -> (Fixture, LeaseId, RequestId) {
+        let mut f = fixture();
+        f.seed("board", &["u1"]);
+        let x = f.grant(
+            &caller("x"),
+            req(on_unit("board", "u1"), MIN, Priority::Normal, "x"),
+        );
+        let (a, _) = f.queue(
+            &caller("a"),
+            req(on_unit("board", "u1"), MIN, Priority::Normal, "a"),
+        );
+        f.queue(
+            &caller("b"),
+            req(on_unit("board", "u1"), MIN, Priority::Normal, "b"),
+        );
+        (f, x.lease_id, a)
+    }
+
+    fn skipping() -> AcquireRequest {
+        let mut r = req(on_unit("board", "u1"), MIN, Priority::Normal, "a");
+        r.skip_checks = true;
+        r
+    }
+
+    mod on_a_request_already_queued {
+        use super::*;
+
+        #[test]
+        fn keeps_its_request_and_position() {
+            let (mut f, _, first) = queued_behind_x();
+            match f.acquire(&caller("a"), skipping()).unwrap() {
+                AcquireOutcome::Queued {
+                    request_id,
+                    position,
+                    existing,
+                    ..
+                } => assert_eq!((request_id, position, existing), (first, 1, true)),
+                other => panic!("expected queued, got {other:?}"),
+            }
+            assert_eq!(f.queued_requests().len(), 2);
+        }
+
+        /// The unit fails its checks once `x` is gone; `a` vouched for it.
+        #[test]
+        fn sets_skip_checks_on_it() {
+            let (mut f, x, _) = queued_behind_x();
+            f.acquire(&caller("a"), skipping()).unwrap();
+            f.probe.fail("u1");
+            f.end(&x);
+            f.dispatch();
+            assert_eq!(f.count(&holder("a"), NoticeKind::Offered), 1);
+        }
+
+        /// The repeat finds the unit free: it is granted at once, past the
+        /// failing check, and the request ends.
+        #[test]
+        fn rechecks_at_once() {
+            let (mut f, x, first) = queued_behind_x();
+            f.probe.fail("u1");
+            f.end(&x);
+            let grant = f.grant(&caller("a"), skipping());
+            assert_eq!(grant.cancelled_requests, vec![first]);
+        }
+    }
+
+    mod on_a_request_already_offered {
+        use super::*;
+
+        /// `a`'s request offered `board/u1`, and `a` repeats.
+        fn offered() -> (Fixture, LeaseId, RequestId, AcquireOutcome) {
+            let (mut f, x, first) = queued_behind_x();
+            f.end(&x);
+            f.dispatch();
+            let offer = f.notices_of(&holder("a"), NoticeKind::Offered)[0]
+                .lease_id
+                .clone()
+                .unwrap();
+            let out = f.acquire(&caller("a"), skipping()).unwrap();
+            (f, offer, first, out)
+        }
+
+        #[test]
+        fn leaves_the_offer_as_it_is() {
+            let (mut f, offer, _, _) = offered();
+            assert_eq!(f.lease_state(&offer), "offered");
+        }
+
+        #[test]
+        fn answers_the_offered_request() {
+            let (_, _, first, out) = offered();
+            match out {
+                AcquireOutcome::Queued {
+                    request_id,
+                    existing,
+                    ..
+                } => assert_eq!((request_id, existing), (first, true)),
+                other => panic!("expected queued, got {other:?}"),
+            }
+        }
+
+        #[test]
+        fn queues_nothing_twice() {
+            let (mut f, _, _, _) = offered();
+            assert_eq!(f.queued_requests().len(), 1);
+        }
+    }
+}
+
+/// Spec §13.6: `--skip-checks` covers a device whose path is missing.
+mod acquire_skip_checks_on_an_absent_device {
+    use super::*;
+
+    #[test]
+    fn grants_with_the_warning() {
+        let mut f = fixture();
+        f.seed("board", &["u1"]);
+        *f.probe.absent.lock().unwrap() = Some(PathBuf::from("/dev/ttyACM9"));
+        let mut r = req(on_unit("board", "u1"), MIN, Priority::Normal, "a");
+        r.skip_checks = true;
+        let grant = f.grant(&caller("a"), r);
+        assert_eq!(
+            grant.warnings,
+            vec!["not present at /dev/ttyACM9; reach it another way".to_owned()]
+        );
+    }
+
+    #[test]
+    fn a_grant_of_a_present_device_has_no_warning() {
+        let mut f = fixture();
+        f.seed("board", &["u1"]);
+        let mut r = req(on_unit("board", "u1"), MIN, Priority::Normal, "a");
+        r.skip_checks = true;
+        assert_eq!(f.grant(&caller("a"), r).warnings, Vec::<String>::new());
+    }
+}
+
+/// Spec §13.3: checks run in the requester's context, its host for an
+/// agent.
+mod health_context {
+    use super::*;
+
+    fn agent(session: &str) -> Caller {
+        Caller {
+            holder: HolderRef::AgentSession {
+                session_id: session.into(),
+            },
+            project: None,
+            override_reason: None,
+        }
+    }
+
+    fn host(pid: u32) -> Host {
+        Host {
+            pid,
+            start_time: 7,
+            boot_id: None,
+        }
+    }
+
+    /// A device resource `board` with unit `u1`, whose default checks
+    /// include `not-open`, whose result depends on who asks.
+    fn not_open_board() -> Fixture {
+        let mut f = fixture();
+        let who = caller("admin");
+        f.store
+            .tx(|tx| -> Result<(), leclerk::inventory::InventoryError> {
+                f.inv.create_resource(
+                    tx,
+                    &who,
+                    &NewResource {
+                        id: rid("board"),
+                        ty: ResourceType::Device,
+                        scope: Scope::User,
+                        description: String::new(),
+                        usage: String::new(),
+                        health: None,
+                        tags: Vec::new(),
+                    },
+                )?;
+                f.inv.add_unit(
+                    tx,
+                    &who,
+                    &rid("board"),
+                    &NewUnit {
+                        id: uid("u1"),
+                        settings: UnitSettings::Device {
+                            path: PathBuf::from("/dev/ttyACM0"),
+                        },
+                        description: String::new(),
+                    },
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        f
+    }
+
+    impl Fixture {
+        fn hosted(&mut self, session: &str, host: &Host) {
+            self.with_tx(|tx| leclerk::store::sessions::add_host(tx, session, host, T0).unwrap());
+        }
+
+        fn contexts(&self) -> Vec<HealthContext> {
+            self.probe.contexts.lock().unwrap().clone()
+        }
+    }
+
+    mod on_an_agents_request {
+        use super::*;
+
+        #[test]
+        fn checks_with_its_sessions_host() {
+            let mut f = not_open_board();
+            f.hosted("s1", &host(4242));
+            f.grant(&agent("s1"), req(on("board"), MIN, Priority::Normal, "a"));
+            assert_eq!(
+                f.contexts(),
+                vec![HealthContext {
+                    host: Some(host(4242))
+                }]
+            );
+        }
+
+        /// Resumed in a second terminal: the newest host counts.
+        #[test]
+        fn checks_with_its_newest_host() {
+            let mut f = not_open_board();
+            f.hosted("s1", &host(4242));
+            f.clock.advance(MIN);
+            f.with_tx(|tx| {
+                leclerk::store::sessions::add_host(tx, "s1", &host(5151), T0 + 60_000).unwrap();
+            });
+            f.grant(&agent("s1"), req(on("board"), MIN, Priority::Normal, "a"));
+            assert_eq!(f.contexts()[0].host, Some(host(5151)));
+        }
+    }
+
+    mod on_a_spec_that_does_not_look_at_openers {
+        use super::*;
+
+        /// Its one result serves every requester.
+        #[test]
+        fn checks_an_agents_request_with_no_host() {
+            let mut f = fixture();
+            f.seed("board", &["u1"]);
+            f.hosted("s1", &host(4242));
+            f.grant(&agent("s1"), req(on("board"), MIN, Priority::Normal, "a"));
+            assert_eq!(f.contexts(), vec![HealthContext::default()]);
+        }
+    }
+
+    mod on_a_persons_request {
+        use super::*;
+
+        #[test]
+        fn checks_with_no_host() {
+            let mut f = not_open_board();
+            f.grant(&caller("a"), req(on("board"), MIN, Priority::Normal, "a"));
+            assert_eq!(f.contexts(), vec![HealthContext::default()]);
+        }
+    }
+
+    mod on_a_unit_that_fails_for_an_earlier_waiter_and_passes_for_a_later_one {
+        use super::*;
+
+        /// `x` holds `board/u1`; person `b`, then agent `s1`, queue for
+        /// it; the unit is open by `s1`'s own process when `x` is done.
+        fn freed() -> Fixture {
+            let mut f = not_open_board();
+            f.hosted("s1", &host(4242));
+            let x = f.grant(
+                &caller("x"),
+                req(on_unit("board", "u1"), MIN, Priority::Normal, "x"),
+            );
+            f.queue(
+                &caller("b"),
+                req(on_unit("board", "u1"), MIN, Priority::Normal, "b"),
+            );
+            f.queue(
+                &agent("s1"),
+                req(on_unit("board", "u1"), MIN, Priority::Normal, "s"),
+            );
+            f.probe.fail("u1");
+            *f.probe.passes_for.lock().unwrap() = Some(host(4242));
+            f.end(&x.lease_id);
+            f.dispatch();
+            f
+        }
+
+        #[test]
+        fn offers_it_to_the_later_waiter() {
+            let mut f = freed();
+            let s1 = HolderRef::AgentSession {
+                session_id: "s1".into(),
+            };
+            assert_eq!(f.count(&s1, NoticeKind::Offered), 1);
+        }
+
+        #[test]
+        fn leaves_the_earlier_waiter_queued() {
+            let mut f = freed();
+            assert_eq!(f.count(&holder("b"), NoticeKind::Offered), 0);
+            assert_eq!(f.queued_requests().len(), 1);
         }
     }
 }

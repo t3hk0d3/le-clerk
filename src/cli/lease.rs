@@ -1629,6 +1629,9 @@ pub fn granted_text(v: &Value) -> String {
         let _ = write!(t, " for {duration}");
     }
     let _ = write!(t, "{SEP}{}\n{}", text(&v["lease_id"]), brief_text(v));
+    for warning in v["warnings"].as_array().into_iter().flatten() {
+        let _ = write!(t, "\nwarning: {}", text(warning));
+    }
     t
 }
 

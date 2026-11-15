@@ -6,6 +6,10 @@
 //! [`CheckJob`] is queued. The engine hands queued jobs to the [`CheckPool`]
 //! once its transaction has ended; the pool's answer comes back as an engine
 //! job that records the result and dispatches again.
+//!
+//! A spec that looks at who holds a device open (`not-open`) answers per
+//! requester: its results are kept per [`HealthContext`]; any other spec's
+//! one result serves every requester.
 
 use std::collections::HashMap;
 use std::io;
@@ -15,7 +19,7 @@ use std::time::Duration;
 use tokio::runtime::Handle;
 use tokio::sync::Semaphore;
 
-use crate::health::{self, HealthResult};
+use crate::health::{self, HealthContext, HealthResult};
 use crate::model::{HealthSpec, ResourceId, UnitId, UnitSettings};
 use crate::scheduler::HealthProbe;
 
@@ -45,6 +49,8 @@ pub struct CheckJob {
     pub resource: ResourceId,
     pub unit: UnitId,
     pub settings: UnitSettings,
+    /// Who the check runs for.
+    pub context: HealthContext,
 }
 
 /// What is known about a unit's health right now.
@@ -74,11 +80,22 @@ struct Entry {
     slot: Slot,
 }
 
-/// Check states by unit row, in memory only (a restart forgets them, which
-/// only costs a check), and the jobs waiting to go to the pool.
+/// The part of `ctx` that `spec`'s result depends on: all of it for a spec
+/// that looks at openers, none for any other.
+pub(super) fn context_for(spec: &HealthSpec, ctx: &HealthContext) -> HealthContext {
+    if health::reads_openers(spec) {
+        ctx.clone()
+    } else {
+        HealthContext::default()
+    }
+}
+
+/// Check states by unit row and [`context_for`] the requester, in memory
+/// only (a restart forgets them, which only costs a check), and the jobs
+/// waiting to go to the pool.
 #[derive(Debug, Default)]
 pub(super) struct CheckBook {
-    entries: HashMap<i64, Entry>,
+    entries: HashMap<(i64, HealthContext), Entry>,
     next_token: u64,
     queued: Vec<CheckJob>,
 }
@@ -87,11 +104,12 @@ impl CheckBook {
     pub(super) fn state(
         &self,
         row: i64,
+        ctx: &HealthContext,
         settings: &UnitSettings,
         spec: &HealthSpec,
         now: i64,
     ) -> CheckState {
-        match self.entries.get(&row) {
+        match self.entries.get(&(row, context_for(spec, ctx))) {
             Some(e) if e.settings == *settings && e.spec == *spec => match e.slot {
                 Slot::Checking { .. } => CheckState::Checking,
                 Slot::Fresh { healthy, until } if now < until => CheckState::Fresh { healthy },
@@ -101,17 +119,18 @@ impl CheckBook {
         }
     }
 
-    /// Whether a check of the unit at `row` is on its way.
+    /// Whether a check of the unit at `row`, for anyone, is on its way.
     pub(super) fn checking(&self, row: i64) -> bool {
         self.entries
-            .get(&row)
-            .is_some_and(|e| matches!(e.slot, Slot::Checking { .. }))
+            .iter()
+            .any(|((r, _), e)| *r == row && matches!(e.slot, Slot::Checking { .. }))
     }
 
-    /// Mark the unit checking and queue a job for it.
+    /// Mark the unit checking for `ctx` and queue a job for it.
     pub(super) fn begin(
         &mut self,
         row: i64,
+        ctx: &HealthContext,
         resource: &ResourceId,
         unit: &UnitId,
         settings: &UnitSettings,
@@ -119,8 +138,9 @@ impl CheckBook {
     ) {
         self.next_token += 1;
         let token = self.next_token;
+        let context = context_for(spec, ctx);
         self.entries.insert(
-            row,
+            (row, context.clone()),
             Entry {
                 settings: settings.clone(),
                 spec: spec.clone(),
@@ -133,20 +153,22 @@ impl CheckBook {
             resource: resource.clone(),
             unit: unit.clone(),
             settings: settings.clone(),
+            context,
         });
     }
 
-    /// Keep an unhealthy result until `until`, whatever the unit's slot
-    /// held.
+    /// Keep an unhealthy result for `ctx` until `until`, whatever the
+    /// unit's slot held.
     pub(super) fn keep_unhealthy(
         &mut self,
         row: i64,
+        ctx: &HealthContext,
         settings: &UnitSettings,
         spec: &HealthSpec,
         until: i64,
     ) {
         self.entries.insert(
-            row,
+            (row, context_for(spec, ctx)),
             Entry {
                 settings: settings.clone(),
                 spec: spec.clone(),
@@ -166,20 +188,31 @@ impl CheckBook {
         healthy: bool,
         until: impl FnOnce(bool) -> i64,
     ) -> bool {
-        match self.entries.get_mut(&ticket.row) {
-            Some(e) if matches!(e.slot, Slot::Checking { token } if token == ticket.token) => {
+        // Tokens are unique across the book, so at most one entry matches.
+        let entry = self.entries.iter_mut().find(|((row, _), e)| {
+            *row == ticket.row
+                && matches!(e.slot, Slot::Checking { token } if token == ticket.token)
+        });
+        match entry {
+            Some((_, e)) => {
                 e.slot = Slot::Fresh {
                     healthy,
                     until: until(healthy),
                 };
                 true
             }
-            _ => false,
+            None => false,
         }
     }
 
+    /// Forget the unit's results and checks, for everyone.
     pub(super) fn forget(&mut self, row: i64) {
-        self.entries.remove(&row);
+        self.entries.retain(|(r, _), _| *r != row);
+    }
+
+    /// Forget the unit's result for `ctx` only.
+    pub(super) fn forget_for(&mut self, row: i64, ctx: &HealthContext, spec: &HealthSpec) {
+        self.entries.remove(&(row, context_for(spec, ctx)));
     }
 
     pub(super) fn take_jobs(&mut self) -> Vec<CheckJob> {
@@ -236,7 +269,13 @@ impl CheckPool {
             };
             let work = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                probe.check(&job.spec, &job.resource, &job.unit, &job.settings)
+                probe.check_for(
+                    &job.spec,
+                    &job.resource,
+                    &job.unit,
+                    &job.settings,
+                    &job.context,
+                )
             });
             let result = match tokio::time::timeout(limit, work).await {
                 Ok(Ok(result)) => result,

@@ -9,12 +9,12 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use leclerk::health::{self, HealthChecker, HealthResult};
+use leclerk::health::{self, HealthChecker, HealthContext, HealthResult, Opener};
 use leclerk::model::{
-    BuiltinCheck, Check, HealthSpec, ResourceId, ServiceMode, UnitId, UnitSettings,
+    BuiltinCheck, Check, HealthSpec, Host, ResourceId, ServiceMode, UnitId, UnitSettings,
 };
-use leclerk::scheduler::HealthProbe;
 use leclerk::scheduler::checks::{CHECK_CONCURRENCY, CheckJob, CheckPool, CheckTicket};
+use leclerk::scheduler::{HealthProbe, liveness};
 
 fn checker() -> HealthChecker {
     HealthChecker::new(Duration::from_secs(1))
@@ -330,6 +330,233 @@ mod device_not_open {
     }
 }
 
+/// `not-open` for a request from an agent whose host (its Claude Code
+/// process) is this test process.
+mod not_open {
+    use std::io::Read;
+
+    use super::*;
+
+    /// This test process, as the requesting agent's host.
+    fn this_host() -> Host {
+        let pid = std::process::id();
+        Host {
+            pid,
+            start_time: liveness::start_time(pid).unwrap(),
+            boot_id: liveness::boot_id(),
+        }
+    }
+
+    fn hosted_by(host: Host) -> HealthContext {
+        HealthContext { host: Some(host) }
+    }
+
+    fn not_open_for(ctx: &HealthContext, path: &Path) -> HealthResult {
+        checker().check_unit_for(
+            &spec(vec![builtin(BuiltinCheck::NotOpen)]),
+            &ResourceId::parse("dev").unwrap(),
+            &UnitId::parse("u1").unwrap(),
+            &device(path),
+            ctx,
+        )
+    }
+
+    /// A child of this process holding `path` open; killed on drop.
+    struct Child(std::process::Child);
+
+    impl Child {
+        fn open(path: &Path) -> Self {
+            let mut child = Command::new("sh")
+                .arg("-c")
+                .arg("exec 3<\"$1\"; echo ready; exec sleep 30")
+                .arg("sh")
+                .arg(path)
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut byte = [0u8; 1];
+            child
+                .stdout
+                .as_mut()
+                .unwrap()
+                .read_exact(&mut byte)
+                .unwrap();
+            Self(child)
+        }
+
+        fn pid(&self) -> u32 {
+            self.0.id()
+        }
+    }
+
+    impl Drop for Child {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// A process holding `path` open that does not descend from this
+    /// process: a shell starts it in the background and exits, so it is
+    /// re-parented. Killed on drop.
+    struct Orphan(u32);
+
+    impl Orphan {
+        fn open(path: &Path) -> Self {
+            let out = Command::new("sh")
+                .arg("-c")
+                .arg("exec 3<\"$1\"; sleep 30 >/dev/null 2>&1 & echo $!")
+                .arg("sh")
+                .arg(path)
+                .output()
+                .unwrap();
+            let pid: u32 = String::from_utf8(out.stdout)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|c| c.trim() != "sleep")
+            {
+                assert!(Instant::now() < deadline, "the orphan never ran sleep");
+                thread::sleep(Duration::from_millis(10));
+            }
+            Self(pid)
+        }
+    }
+
+    impl Drop for Orphan {
+        fn drop(&mut self) {
+            // SAFETY: `kill` has no memory-safety preconditions.
+            unsafe {
+                libc::kill(libc::pid_t::try_from(self.0).unwrap(), libc::SIGKILL);
+            }
+        }
+    }
+
+    mod on_openers_all_descending_from_the_requesting_host {
+        use super::*;
+
+        #[test]
+        fn passes() {
+            let f = tempfile::NamedTempFile::new().unwrap();
+            let _a = Child::open(f.path());
+            let _b = Child::open(f.path());
+            assert_eq!(
+                not_open_for(&hosted_by(this_host()), f.path()),
+                HealthResult::Healthy
+            );
+        }
+
+        #[test]
+        fn reports_each_opener_as_own_with_its_pid_and_command() {
+            let f = tempfile::NamedTempFile::new().unwrap();
+            let child = Child::open(f.path());
+            let openers = health::openers(f.path(), &hosted_by(this_host())).unwrap();
+            assert_eq!(
+                openers,
+                vec![Opener {
+                    pid: child.pid(),
+                    command: "sleep".to_owned(),
+                    own: true,
+                }]
+            );
+        }
+    }
+
+    mod on_an_opener_elsewhere {
+        use super::*;
+
+        #[test]
+        fn fails_naming_its_pid_and_command() {
+            let f = tempfile::NamedTempFile::new().unwrap();
+            let orphan = Orphan::open(f.path());
+            let msg = unhealthy(not_open_for(&hosted_by(this_host()), f.path()));
+            assert_eq!(msg, format!("open by pid {} (sleep)", orphan.0));
+        }
+
+        #[test]
+        fn reports_it_as_not_own() {
+            let f = tempfile::NamedTempFile::new().unwrap();
+            let orphan = Orphan::open(f.path());
+            let openers = health::openers(f.path(), &hosted_by(this_host())).unwrap();
+            assert_eq!(
+                openers,
+                vec![Opener {
+                    pid: orphan.0,
+                    command: "sleep".to_owned(),
+                    own: false,
+                }]
+            );
+        }
+    }
+
+    mod on_an_own_opener_beside_one_elsewhere {
+        use super::*;
+
+        #[test]
+        fn fails_naming_both_and_which_this_session_started() {
+            let f = tempfile::NamedTempFile::new().unwrap();
+            let child = Child::open(f.path());
+            let orphan = Orphan::open(f.path());
+            let msg = unhealthy(not_open_for(&hosted_by(this_host()), f.path()));
+            assert!(msg.starts_with("open by pid "), "{msg}");
+            assert!(
+                msg.contains(&format!(
+                    "pid {} (sleep, started by this session)",
+                    child.pid()
+                )),
+                "{msg}"
+            );
+            assert!(msg.contains(&format!("pid {} (sleep)", orphan.0)), "{msg}");
+        }
+    }
+
+    mod on_a_host_pid_with_another_start_time {
+        use super::*;
+
+        /// The pid was reused: the process at it is not the host.
+        #[test]
+        fn fails_for_a_child_of_that_pid() {
+            let f = tempfile::NamedTempFile::new().unwrap();
+            let child = Child::open(f.path());
+            let mut host = this_host();
+            host.start_time += 1;
+            let msg = unhealthy(not_open_for(&hosted_by(host), f.path()));
+            assert_eq!(msg, format!("open by pid {} (sleep)", child.pid()));
+        }
+    }
+
+    mod on_a_host_from_another_boot {
+        use super::*;
+
+        #[test]
+        fn fails_for_a_child_of_that_pid() {
+            let f = tempfile::NamedTempFile::new().unwrap();
+            let _child = Child::open(f.path());
+            let mut host = this_host();
+            host.boot_id = Some("another-boot".to_owned());
+            assert_ne!(
+                not_open_for(&hosted_by(host), f.path()),
+                HealthResult::Healthy
+            );
+        }
+    }
+
+    mod on_a_request_with_no_host {
+        use super::*;
+
+        /// A person's request: no opener is its own.
+        #[test]
+        fn fails_for_a_child_of_this_process() {
+            let f = tempfile::NamedTempFile::new().unwrap();
+            let child = Child::open(f.path());
+            let msg = unhealthy(not_open_for(&HealthContext::default(), f.path()));
+            assert_eq!(msg, format!("open by pid {} (sleep)", child.pid()));
+        }
+    }
+}
+
 mod none_and_lists {
     use super::*;
 
@@ -568,6 +795,7 @@ fn job(row: i64) -> CheckJob {
         settings: UnitSettings::Generic {
             identity_key: "k".into(),
         },
+        context: HealthContext::default(),
     }
 }
 

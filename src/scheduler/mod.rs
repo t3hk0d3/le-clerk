@@ -41,7 +41,7 @@ use thiserror::Error;
 use crate::clock::Clock;
 use crate::config::Config;
 use crate::error::ErrorCode;
-use crate::health::{self, HealthChecker, HealthResult};
+use crate::health::{self, HealthChecker, HealthContext, HealthResult, Opener};
 use crate::inventory::{Inventory, InventoryError, View};
 use crate::model::{
     BuiltinCheck, Caller, Check, DirtyInfo, EndCause, HealthSpec, HolderRef, LeaseId, LeaseState,
@@ -54,7 +54,7 @@ use crate::store::leases::{self, LeaseRow, NewLease, NewRequest, RequestRow};
 use crate::store::notices::{self, Notice};
 use crate::store::{StoreError, Tx, audit};
 
-use checks::{CheckBook, CheckJob, CheckState, CheckTicket, HEALTHY_TTL};
+use checks::{CheckBook, CheckJob, CheckState, CheckTicket, HEALTHY_TTL, context_for};
 use dispatch::{HealthCache, QueueSnapshot};
 
 pub use forced::LeaseEdit;
@@ -71,6 +71,31 @@ pub trait HealthProbe: Send + Sync {
         unit: &UnitId,
         settings: &UnitSettings,
     ) -> HealthResult;
+
+    /// Run `spec` against the unit for a request from `ctx`. The default
+    /// ignores `ctx`, for probes whose answer does not depend on who asks.
+    fn check_for(
+        &self,
+        spec: &HealthSpec,
+        resource: &ResourceId,
+        unit: &UnitId,
+        settings: &UnitSettings,
+        _ctx: &HealthContext,
+    ) -> HealthResult {
+        self.check(spec, resource, unit, settings)
+    }
+
+    /// The processes of the requester in `ctx` that hold the unit open,
+    /// when `spec` looks at openers. Empty (the default) for probes that
+    /// do not.
+    fn own_openers(
+        &self,
+        _spec: &HealthSpec,
+        _settings: &UnitSettings,
+        _ctx: &HealthContext,
+    ) -> Vec<Opener> {
+        Vec::new()
+    }
 
     /// Whether running `spec` can block, so that it must run off the engine
     /// thread. `false` (the default, for probes that answer at once) has
@@ -96,6 +121,35 @@ impl HealthProbe for HealthChecker {
         settings: &UnitSettings,
     ) -> HealthResult {
         self.check_unit(spec, resource, unit, settings)
+    }
+
+    fn check_for(
+        &self,
+        spec: &HealthSpec,
+        resource: &ResourceId,
+        unit: &UnitId,
+        settings: &UnitSettings,
+        ctx: &HealthContext,
+    ) -> HealthResult {
+        self.check_unit_for(spec, resource, unit, settings, ctx)
+    }
+
+    fn own_openers(
+        &self,
+        spec: &HealthSpec,
+        settings: &UnitSettings,
+        ctx: &HealthContext,
+    ) -> Vec<Opener> {
+        match settings {
+            UnitSettings::Device { path } if ctx.host.is_some() && health::reads_openers(spec) => {
+                health::openers(path, ctx)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|o| o.own)
+                    .collect()
+            }
+            _ => Vec::new(),
+        }
     }
 
     /// Network and custom checks can take up to the timeout; the local
@@ -207,6 +261,14 @@ pub struct Grant {
     /// grant. Absent from the answer when there are none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub cancelled_requests: Vec<RequestId>,
+    /// The caller's own processes holding the unit open, which its checks
+    /// let through. Absent from the answer when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub own_openers: Vec<Opener>,
+    /// What the caller must know about the unit it got, e.g. a device
+    /// path with nothing at it. Absent from the answer when there is none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// The answer to an acquire.
@@ -455,15 +517,6 @@ pub enum SchedulerError {
     /// The lease is not in a state that allows this.
     #[error("the lease {}, which does not allow that", state_in_words(*state))]
     BadState { state: LeaseState },
-    /// `skip_checks` vouches for a device, but nothing is at its path.
-    #[error(
-        "the device is absent: nothing is at {}, so --skip-checks cannot vouch for it",
-        path.display()
-    )]
-    DeviceAbsent {
-        /// The unit's device path.
-        path: PathBuf,
-    },
     /// A note is too long.
     #[error(transparent)]
     Text(#[from] TextError),
@@ -486,7 +539,6 @@ impl ErrorCode for SchedulerError {
             SchedulerError::NoUnits => "no_units",
             SchedulerError::BorrowerNotOverrun { .. } => "borrower_not_overrun",
             SchedulerError::BadState { .. } => "bad_state",
-            SchedulerError::DeviceAbsent { .. } => "device_absent",
             SchedulerError::Text(e) => e.code(),
             SchedulerError::Store(e) => e.code(),
         }
@@ -500,7 +552,6 @@ impl ErrorCode for SchedulerError {
             SchedulerError::BorrowerNotOverrun { due_at } => Some(json!({ "due_at": due_at })),
             SchedulerError::ExtendNotLater { ends_at } => Some(json!({ "ends_at": ends_at })),
             SchedulerError::NotYours { holder_kind } => Some(json!({ "holder_kind": holder_kind })),
-            SchedulerError::DeviceAbsent { path } => Some(json!({ "path": path })),
             _ => None,
         }
     }
@@ -1049,37 +1100,39 @@ impl Scheduler {
         cache: &mut HealthCache,
         resource: &Resource,
         unit: &Unit,
+        ctx: &HealthContext,
     ) -> Result<Verdict, SchedulerError> {
-        if let Some(ok) = cache.get(&unit.row) {
+        let spec = health_spec(resource, unit);
+        let key = (unit.row, context_for(&spec, ctx));
+        if let Some(ok) = cache.get(&key) {
             return Ok(Verdict::from(*ok));
         }
-        let spec = health_spec(resource, unit);
         let now = self.now();
         {
             let mut book = self.check_book();
-            match book.state(unit.row, &unit.settings, &spec, now) {
+            match book.state(unit.row, ctx, &unit.settings, &spec, now) {
                 CheckState::Fresh { healthy } => return Ok(Verdict::from(healthy)),
                 CheckState::Checking => return Ok(Verdict::Checking),
                 CheckState::Due => {}
             }
             if self.health.blocks(&spec) {
-                book.begin(unit.row, &resource.id, &unit.id, &unit.settings, &spec);
+                book.begin(unit.row, ctx, &resource.id, &unit.id, &unit.settings, &spec);
                 return Ok(Verdict::Checking);
             }
         }
         let result = self
             .health
-            .check(&spec, &resource.id, &unit.id, &unit.settings);
+            .check_for(&spec, &resource.id, &unit.id, &unit.settings, &key.1);
         let ok = result == HealthResult::Healthy;
         inventory_sql::record_health(tx, unit.row, &health_text(result), now)?;
         let mut book = self.check_book();
         if ok {
-            book.forget(unit.row);
+            book.forget_for(unit.row, ctx, &spec);
         } else {
             let until = now.saturating_add(millis(HEALTH_RECHECK_BACKOFF));
-            book.keep_unhealthy(unit.row, &unit.settings, &spec, until);
+            book.keep_unhealthy(unit.row, ctx, &unit.settings, &spec, until);
         }
-        cache.insert(unit.row, ok);
+        cache.insert(key, ok);
         Ok(Verdict::from(ok))
     }
 
@@ -1241,11 +1294,7 @@ impl Scheduler {
         if pinned.is_some_and(|u| u.retiring) || (pinned.is_none() && all_retiring) {
             return Err(SchedulerError::Retiring);
         }
-        if req.skip_checks
-            && let Some(path) = pinned.and_then(|u| self.health.absent_path(&u.settings))
-        {
-            return Err(SchedulerError::DeviceAbsent { path });
-        }
+        let ctx = dispatch::health_context(tx, &who.holder)?;
         let ask = Ask {
             holder: &who.holder,
             project: who.project.as_ref(),
@@ -1266,7 +1315,7 @@ impl Scheduler {
                 continue;
             }
             if !req.skip_checks {
-                match self.healthy(tx, &mut cache, &resource, unit)? {
+                match self.healthy(tx, &mut cache, &resource, unit, &ctx)? {
                     Verdict::Healthy => {}
                     Verdict::Unhealthy => continue,
                     Verdict::Checking => {
@@ -1275,7 +1324,7 @@ impl Scheduler {
                     }
                 }
             }
-            return self.grant(tx, who, req, &resource, unit, &ask);
+            return self.grant(tx, who, req, &resource, unit, &ask, &ctx);
         }
         // A repeat need not wait: its request stands whatever the check
         // says. An override does, as it may displace a lease for nothing.
@@ -1287,8 +1336,13 @@ impl Scheduler {
         self.queue_request(tx, who, req, &resource, pinned, &ask)
     }
 
-    /// Grant the free `unit` to `who` at once, ending its other requests
-    /// for that unit.
+    /// Grant the free `unit` to `who` (checked for `ctx`) at once, ending
+    /// its other requests for that unit. The grant names the caller's own
+    /// processes its checks let through, and warns of a device path with
+    /// nothing at it (`skip_checks` vouches for a board reached another
+    /// way).
+    // One argument over the lint's limit; `ctx` belongs to neither bundle.
+    #[allow(clippy::too_many_arguments)]
     fn grant(
         &self,
         tx: &Tx,
@@ -1297,7 +1351,21 @@ impl Scheduler {
         resource: &Resource,
         unit: &Unit,
         ask: &Ask<'_>,
+        ctx: &HealthContext,
     ) -> Result<AcquireOutcome, SchedulerError> {
+        let mut warnings = Vec::new();
+        let own_openers = if req.skip_checks {
+            if let Some(path) = self.health.absent_path(&unit.settings) {
+                warnings.push(format!(
+                    "not present at {}; reach it another way",
+                    path.display()
+                ));
+            }
+            Vec::new()
+        } else {
+            self.health
+                .own_openers(&health_spec(resource, unit), &unit.settings, ctx)
+        };
         let handed = self.hand_over(tx, resource, unit, ask, LeaseState::Held)?;
         audit::record(
             tx,
@@ -1312,6 +1380,7 @@ impl Scheduler {
                 "override_reason": req.override_reason,
                 "dirty": handed.dirty,
                 "skip_checks": req.skip_checks,
+                "warnings": warnings,
             }),
         )?;
         let cancelled_requests = self.cancel_own_requests_for(tx, who, unit.row)?;
@@ -1330,6 +1399,8 @@ impl Scheduler {
             ends_at: handed.ends_at.unwrap_or_default(),
             dirty: handed.dirty,
             cancelled_requests,
+            own_openers,
+            warnings,
         }))
     }
 
@@ -1426,6 +1497,18 @@ impl Scheduler {
             Self::own_queued_request(tx, who, resource.row, pinned.map(|u| u.row))?
         {
             if displaced.is_none() || existing.override_lease.is_some() {
+                if req.skip_checks && !existing.skip_checks {
+                    // The caller now vouches for the unit: the request keeps
+                    // its place and is offered past failing checks.
+                    leases::set_request_skip_checks(tx, existing.row)?;
+                    audit::record(
+                        tx,
+                        self.now(),
+                        who,
+                        "request_skip_checks",
+                        &json!({ "request": existing.id }),
+                    )?;
+                }
                 let queue = QueueSnapshot::load(tx)?;
                 let (position, estimated_wait, blocked_by) =
                     self.queued_state(tx, who, &queue, existing.row, resource, pinned)?;

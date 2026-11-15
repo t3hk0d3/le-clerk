@@ -8,8 +8,9 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde_json::json;
 
+use crate::health::HealthContext;
 use crate::model::{
-    DirtyReason, EndCause, LeaseState, Priority, Resource, ResourceId, Unit, UnitId,
+    DirtyReason, EndCause, HolderRef, LeaseState, Priority, Resource, ResourceId, Unit, UnitId,
 };
 use crate::scheduler::{
     Ask, HandedOver, Scheduler, SchedulerError, Verdict, clerk_actor, group, group_busy, notify,
@@ -17,11 +18,25 @@ use crate::scheduler::{
 use crate::store::inventory as inventory_sql;
 use crate::store::leases::{self, LeaseRow, RequestRow};
 use crate::store::notices::{Notice, NoticeKind};
-use crate::store::{Tx, audit};
+use crate::store::{Tx, audit, sessions};
 
-/// Results of checks run in place in one scheduling pass, by unit row, so
-/// that a unit is checked at most once per pass.
-pub(super) type HealthCache = HashMap<i64, bool>;
+/// Results of checks run in place in one scheduling pass, by unit row and
+/// the context the result depends on, so that a unit is checked at most
+/// once per pass for each.
+pub(super) type HealthCache = HashMap<(i64, HealthContext), bool>;
+
+/// Who `holder`'s checks run for: an agent session's current host, so that
+/// its own processes do not block it; nobody's for any other holder.
+///
+/// # Errors
+/// [`SchedulerError::Store`] on storage failure.
+pub(super) fn health_context(tx: &Tx, holder: &HolderRef) -> Result<HealthContext, SchedulerError> {
+    let host = match holder {
+        HolderRef::AgentSession { session_id } => sessions::current_host(tx, session_id)?,
+        HolderRef::CliProcess { .. } | HolderRef::User { .. } => None,
+    };
+    Ok(HealthContext { host })
+}
 
 /// Queue order: override requests that displaced a lease first, then higher
 /// priority, then by row id: insertion order, never the clock (which can
@@ -370,6 +385,7 @@ impl Scheduler {
             waiters.sort_by_key(queue_key);
             'waiters: for waiter in &waiters {
                 let resource = inventory_sql::load_resource(tx, waiter.resource_row)?;
+                let ctx = health_context(tx, &waiter.holder)?;
                 let mut candidates: Vec<&Unit> = members
                     .iter()
                     .filter(|u| {
@@ -383,7 +399,7 @@ impl Scheduler {
                     let verdict = if waiter.skip_checks {
                         Verdict::Healthy
                     } else {
-                        self.healthy(tx, cache, &resource, unit)?
+                        self.healthy(tx, cache, &resource, unit, &ctx)?
                     };
                     match verdict {
                         Verdict::Healthy => {
