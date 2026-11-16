@@ -486,13 +486,24 @@ impl Inventory {
         Ok(hits)
     }
 
-    /// The identity of candidate `c` as it is now: a device whose path exists
-    /// is looked at again (a replugged board has a new node), any other unit
-    /// keeps the identity stored when it was added.
+    /// The identity of candidate `c` as it is now. A device whose path exists
+    /// is looked at again (a replugged board has a new node). An unplugged
+    /// one keeps only its USB identity and its configured path: the node it
+    /// was registered on may be another board's now. Any other unit keeps the
+    /// identity stored when it was added.
     fn identity_now(&self, c: &Candidate) -> Identity {
-        match &c.settings {
-            UnitSettings::Device { path } if std::fs::metadata(path).is_ok() => {
+        match (&c.settings, &c.identity) {
+            (UnitSettings::Device { path }, _) if std::fs::metadata(path).is_ok() => {
                 Identity::from_settings(&c.settings, &self.sysfs)
+            }
+            (UnitSettings::Device { path }, Identity::Device(stored)) => {
+                Identity::Device(dedup::DeviceIdentity {
+                    canonical_path: path.clone(),
+                    rdev: None,
+                    node_kind: None,
+                    inode: None,
+                    usb: stored.usb.clone(),
+                })
             }
             _ => c.identity.clone(),
         }

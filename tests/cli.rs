@@ -685,6 +685,71 @@ mod cli {
                 assert_eq!(error["details"]["unit"], "u1");
             }
 
+            /// An unplugged board: another board on its old node is not it.
+            #[test]
+            fn an_unplugged_device_does_not_match_its_old_node() {
+                let env = Env::new();
+                let dir = env.dir("dev");
+                let (node, link) = (dir.join("node"), dir.join("by-id"));
+                std::fs::write(&node, "").unwrap();
+                std::os::unix::fs::symlink(&node, &link).unwrap();
+                json_of(
+                    env.cmd()
+                        .args(["resource", "create", "board", "--type", "device"]),
+                );
+                json_of(env.cmd().args([
+                    "unit",
+                    "add",
+                    "board",
+                    "u1",
+                    "--path",
+                    link.to_str().unwrap(),
+                ]));
+                // Unplugged: its by-id link is gone; another board gets the node.
+                std::fs::remove_file(&link).unwrap();
+                let body = json_of(env.cmd().args([
+                    "unit",
+                    "add",
+                    "board",
+                    "u2",
+                    "--path",
+                    node.to_str().unwrap(),
+                ]));
+                assert_eq!(body["unit"]["id"], "u2", "{body}");
+            }
+
+            /// An unplugged unit still matches a new unit with its own path.
+            #[test]
+            fn an_unplugged_device_still_matches_its_own_path() {
+                let env = Env::new();
+                let dir = env.dir("dev");
+                let link = dir.join("by-id");
+                json_of(
+                    env.cmd()
+                        .args(["resource", "create", "board", "--type", "device"]),
+                );
+                json_of(env.cmd().args([
+                    "unit",
+                    "add",
+                    "board",
+                    "u1",
+                    "--path",
+                    link.to_str().unwrap(),
+                ]));
+                let error = error_of(
+                    env.cmd().args([
+                        "unit",
+                        "add",
+                        "board",
+                        "u2",
+                        "--path",
+                        link.to_str().unwrap(),
+                    ]),
+                    4,
+                );
+                assert_eq!(error["code"], "duplicate_in_scope");
+            }
+
             /// A board replugged elsewhere: its registered path now leads to
             /// another node, and its old node is not it any more.
             #[test]
