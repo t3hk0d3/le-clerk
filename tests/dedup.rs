@@ -601,3 +601,42 @@ mod usb_lookup_fix_round_1 {
         }
     }
 }
+
+mod device_matching {
+    use super::*;
+
+    /// A device identity as the store keeps it, on node 166:5 with `serial`.
+    fn on_acm5(serial: &str) -> Identity {
+        serde_json::from_value(serde_json::json!({
+            "type": "device",
+            "canonical_path": "/dev/ttyACM5",
+            "rdev": 42501,
+            "node_kind": "Char",
+            "inode": [7, 1423],
+            "usb": {"vendor": "1a86", "product": "55d3", "serial": serial, "interface": "00"},
+        }))
+        .unwrap()
+    }
+
+    mod on_different_usb_serials_on_a_reused_node {
+        use super::*;
+
+        /// A board replugged elsewhere left its old node to another board.
+        #[test]
+        fn do_not_match() {
+            let old = on_acm5("5B5E007065");
+            let new = on_acm5("5C93006304");
+            assert_eq!(matches(&new, &old), Match::None);
+        }
+    }
+
+    mod on_the_same_usb_serial {
+        use super::*;
+
+        #[test]
+        fn match_on_the_serial() {
+            let a = on_acm5("5B5E007065");
+            assert_eq!(matches(&a, &a.clone()), Match::Hit(Signal::UsbSerial));
+        }
+    }
+}

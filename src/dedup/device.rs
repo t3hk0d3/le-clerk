@@ -126,14 +126,22 @@ fn usb_lookup(sysfs_root: &Path, kind: NodeKind, rdev: u64) -> Option<UsbId> {
 
 /// Signals in priority order: USB id (vendor, product, serial, interface), device number, inode, path.
 ///
+/// Two USB identities that differ are two devices, whatever else matches:
+/// node numbers and paths are reassigned when boards are replugged, so a
+/// board on another board's old node must not look like it.
+///
 /// Inode and device number are compared only when both sides have one (device
 /// numbers also only for the same node kind), so two
 /// missing paths cannot match through absent data. Canonical paths are always
 /// compared; for a missing path that is its given path, i.e. a literal
 /// comparison.
 pub(super) fn matches(a: &DeviceIdentity, b: &DeviceIdentity) -> Match {
-    if a.usb.is_some() && a.usb == b.usb {
-        return Match::Hit(Signal::UsbSerial);
+    if let (Some(x), Some(y)) = (&a.usb, &b.usb) {
+        return if x == y {
+            Match::Hit(Signal::UsbSerial)
+        } else {
+            Match::None
+        };
     }
     if a.rdev.is_some() && a.rdev == b.rdev && a.node_kind == b.node_kind {
         return Match::Hit(Signal::Rdev);

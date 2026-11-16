@@ -507,6 +507,8 @@ pub struct Candidate {
     pub resource_id: ResourceId,
     pub scope: Scope,
     pub identity: Identity,
+    /// The unit's settings, to work out its identity as it is now.
+    pub settings: UnitSettings,
     pub resource_description: String,
     pub unit_description: String,
 }
@@ -523,7 +525,7 @@ pub fn candidates(
 ) -> Result<Vec<Candidate>, StoreError> {
     let mut stmt = tx.conn().prepare(
         "SELECT u.row_id, u.id, r.row_id, r.id, r.scope_kind, r.project_key, u.identity, \
-         r.description, u.description \
+         r.description, u.description, u.settings \
          FROM units u JOIN resources r ON r.row_id = u.resource_row \
          WHERE r.type = ?1 AND u.identity IS NOT NULL AND u.row_id != ?2 \
          ORDER BY u.row_id",
@@ -542,6 +544,7 @@ pub fn candidates(
                     r.get::<_, String>(6)?,
                     r.get::<_, String>(7)?,
                     r.get::<_, String>(8)?,
+                    r.get::<_, String>(9)?,
                 ))
             },
         )?
@@ -558,6 +561,7 @@ pub fn candidates(
                 identity,
                 resource_description,
                 unit_description,
+                settings,
             )| {
                 Ok(Candidate {
                     unit_row,
@@ -567,6 +571,7 @@ pub fn candidates(
                         .map_err(|_| StoreError::Corrupt("resources.id"))?,
                     scope: scope_from_columns(&kind, key)?,
                     identity: serde_json::from_str(&identity)?,
+                    settings: serde_json::from_str(&settings)?,
                     resource_description,
                     unit_description,
                 })

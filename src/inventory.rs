@@ -455,6 +455,7 @@ impl Inventory {
     /// excluding `exclude` (the unit being changed) and units an
     /// administrator unlinked from it. Fails on a hit in `scope` itself.
     fn find_hits(
+        &self,
         tx: &Tx,
         ty: ResourceType,
         scope: &Scope,
@@ -463,7 +464,8 @@ impl Inventory {
     ) -> Result<Vec<Candidate>, InventoryError> {
         let mut hits: Vec<Candidate> = Vec::new();
         for c in sql::candidates(tx, ty, exclude)? {
-            if !matches!(dedup::matches(identity, &c.identity), Match::Hit(_)) {
+            let theirs = self.identity_now(&c);
+            if !matches!(dedup::matches(identity, &theirs), Match::Hit(_)) {
                 continue;
             }
             if let Some(subject) = exclude
@@ -482,6 +484,18 @@ impl Inventory {
             });
         }
         Ok(hits)
+    }
+
+    /// The identity of candidate `c` as it is now: a device whose path exists
+    /// is looked at again (a replugged board has a new node), any other unit
+    /// keeps the identity stored when it was added.
+    fn identity_now(&self, c: &Candidate) -> Identity {
+        match &c.settings {
+            UnitSettings::Device { path } if std::fs::metadata(path).is_ok() => {
+                Identity::from_settings(&c.settings, &self.sysfs)
+            }
+            _ => c.identity.clone(),
+        }
     }
 
     /// Refuse a unit (`subject`, the existing row when it is being changed)
@@ -882,7 +896,7 @@ impl Inventory {
             return Err(InventoryError::AlreadyExists);
         }
         let identity = Identity::from_settings(&new.settings, &self.sysfs);
-        let hits = Self::find_hits(tx, current.ty, &current.scope, &identity, None)?;
+        let hits = self.find_hits(tx, current.ty, &current.scope, &identity, None)?;
         Self::guard_hits(tx, None, &hits)?;
         let unit_row = sql::insert_unit(
             tx,
@@ -942,7 +956,7 @@ impl Inventory {
         // Check before writing anything, so a rejected change leaves no trace.
         let recomputed = if changed {
             let identity = Identity::from_settings(&settings, &self.sysfs);
-            let hits = Self::find_hits(
+            let hits = self.find_hits(
                 tx,
                 current.ty,
                 &current.scope,

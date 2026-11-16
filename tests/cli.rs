@@ -684,6 +684,41 @@ mod cli {
                 assert_eq!(error["code"], "duplicate_in_scope");
                 assert_eq!(error["details"]["unit"], "u1");
             }
+
+            /// A board replugged elsewhere: its registered path now leads to
+            /// another node, and its old node is not it any more.
+            #[test]
+            fn a_moved_device_does_not_match_its_old_node() {
+                let env = Env::new();
+                let dir = env.dir("dev");
+                let (old, new, link) = (dir.join("old"), dir.join("new"), dir.join("by-id"));
+                std::fs::write(&old, "").unwrap();
+                std::fs::write(&new, "").unwrap();
+                std::os::unix::fs::symlink(&old, &link).unwrap();
+                json_of(
+                    env.cmd()
+                        .args(["resource", "create", "board", "--type", "device"]),
+                );
+                json_of(env.cmd().args([
+                    "unit",
+                    "add",
+                    "board",
+                    "u1",
+                    "--path",
+                    link.to_str().unwrap(),
+                ]));
+                std::fs::remove_file(&link).unwrap();
+                std::os::unix::fs::symlink(&new, &link).unwrap();
+                let body = json_of(env.cmd().args([
+                    "unit",
+                    "add",
+                    "board",
+                    "u2",
+                    "--path",
+                    old.to_str().unwrap(),
+                ]));
+                assert_eq!(body["unit"]["id"], "u2", "{body}");
+            }
         }
 
         mod on_similar_in_other_project {
