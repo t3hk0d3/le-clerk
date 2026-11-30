@@ -151,19 +151,23 @@ name_id!(
 );
 ulid_id!(
     /// Identifier of a lease (`lse_<ULID>`).
-    LeaseId, "lse_"
+    LeaseId,
+    "lse_"
 );
 ulid_id!(
     /// Identifier of a request (`req_<ULID>`).
-    RequestId, "req_"
+    RequestId,
+    "req_"
 );
 ulid_id!(
     /// Identifier of a promotion (`prm_<ULID>`).
-    PromotionId, "prm_"
+    PromotionId,
+    "prm_"
 );
 ulid_id!(
     /// Identifier of a notice (`ntc_<ULID>`).
-    NoticeId, "ntc_"
+    NoticeId,
+    "ntc_"
 );
 id_common!(
     ResourceId,

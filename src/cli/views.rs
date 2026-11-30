@@ -230,6 +230,8 @@ pub async fn leases(ctx: &Ctx, mine: bool) -> anyhow::Result<()> {
                 )
                 .await?;
             result["armed"] = json!(brief["open_waits"].as_u64().unwrap_or(0) > 0);
+            // A daemon that does not say means not watched.
+            result["watched"] = json!(brief["watched"] == true);
         }
         return ctx.out.emit(&View::new(result, my_leases_text));
     }

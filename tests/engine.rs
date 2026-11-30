@@ -268,6 +268,109 @@ fn hanging_engine(held: mpsc::Receiver<()>) -> EngineHandle {
 mod engine {
     use super::*;
 
+    mod sessions_watched {
+        use super::*;
+        use leclerk::engine::HookCommand;
+
+        const STEP: Duration = Duration::from_millis(20);
+
+        async fn watched(h: &EngineHandle, session: &str) -> Value {
+            let brief = HookCommand::parse("session_brief", json!({ "session_id": session }));
+            h.hook(brief.unwrap()).await.unwrap()["watched"].clone()
+        }
+
+        async fn end(h: &EngineHandle, session: &str, reason: &str) {
+            let args = json!({ "session_id": session, "host": me(), "reason": reason });
+            h.hook(HookCommand::parse("session_end", args).unwrap())
+                .await
+                .unwrap();
+        }
+
+        mod on_a_watcher_arming_for_a_session {
+            use super::*;
+
+            #[tokio::test]
+            async fn session_brief_answers_watched_true() {
+                let (h, _clock) = spawn();
+                h.agent_wait("s1".into(), me(), STEP, true, "watch-01ABC".into())
+                    .await
+                    .unwrap();
+                assert_eq!(watched(&h, "s1").await, json!(true));
+            }
+
+            #[tokio::test]
+            async fn another_session_is_not_watched() {
+                let (h, _clock) = spawn();
+                h.agent_wait("s1".into(), me(), STEP, true, "watch-01ABC".into())
+                    .await
+                    .unwrap();
+                assert_eq!(watched(&h, "s2").await, json!(false));
+            }
+        }
+
+        mod on_a_watcher_turned_away_by_another_wait {
+            use super::*;
+
+            #[tokio::test]
+            async fn watched_stays_false() {
+                let (h, _clock) = spawn();
+                h.agent_wait("s1".into(), me(), STEP, true, "arm-a".into())
+                    .await
+                    .unwrap();
+                let got = h
+                    .agent_wait("s1".into(), me(), STEP, true, "watch-01ABC".into())
+                    .await
+                    .unwrap();
+                assert_eq!(got, leclerk::engine::AgentWait::Armed);
+                assert_eq!(watched(&h, "s1").await, json!(false));
+            }
+        }
+
+        mod on_a_plain_clerk_wait_arming {
+            use super::*;
+
+            #[tokio::test]
+            async fn watched_stays_false() {
+                let (h, _clock) = spawn();
+                h.agent_wait("s1".into(), me(), STEP, true, "01ABC".into())
+                    .await
+                    .unwrap();
+                assert_eq!(watched(&h, "s1").await, json!(false));
+            }
+        }
+
+        mod on_the_session_ending {
+            use super::*;
+
+            #[tokio::test]
+            async fn the_flag_goes_with_it() {
+                let (h, _clock) = spawn();
+                h.agent_wait("s1".into(), me(), STEP, true, "watch-01ABC".into())
+                    .await
+                    .unwrap();
+                end(&h, "s1", "clear").await;
+                assert_eq!(watched(&h, "s1").await, json!(false));
+            }
+        }
+
+        mod on_the_session_losing_its_process {
+            use super::*;
+
+            #[tokio::test]
+            async fn a_session_the_process_left_is_no_longer_watched() {
+                let (h, _clock) = spawn();
+                h.agent_wait("s1".into(), me(), STEP, true, "watch-01ABC".into())
+                    .await
+                    .unwrap();
+                let args = json!({ "session_id": "s2", "host": me(), "source": "clear" });
+                h.hook(HookCommand::parse("session_start", args).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(watched(&h, "s1").await, json!(false));
+            }
+        }
+    }
+
     mod on_a_slow_custom_check_during_hook_calls {
         use super::*;
         use leclerk::engine::{AgentWait, HookCommand};

@@ -80,6 +80,10 @@ struct Session {
     hosts: Vec<Host>,
     /// When the grace runs out, unix ms; set only while it has no host.
     grace_until: Option<i64>,
+    /// A `clerk hook watch` has armed for it: in memory only, re-learned at
+    /// the watcher's next step after a daemon restart, and gone with the
+    /// session's last host.
+    watched: bool,
 }
 
 /// The liveness record of every agent session the engine has seen.
@@ -242,6 +246,10 @@ impl Sessions {
         let session = self.known.entry(session_id.to_owned()).or_default();
         session.hosts.retain(|h| h != host);
         host_store::remove_host(tx, session_id, host)?;
+        if session.hosts.is_empty() {
+            // Its watcher ran in the process that is gone or moved on.
+            session.watched = false;
+        }
         if session.hosts.is_empty() && session.grace_until.is_none() {
             session.grace_until = Some(now_ms.saturating_add(self.grace_ms));
             return Ok(true);
@@ -299,6 +307,22 @@ impl Sessions {
     #[must_use]
     pub fn is_alive(&self, session_id: &str) -> bool {
         !self.hosts_of(session_id).is_empty()
+    }
+
+    /// A watcher (`clerk hook watch`) armed for `session_id`: it is watched
+    /// until the session ends or loses its process. Nothing for a session
+    /// not known.
+    pub fn set_watched(&mut self, session_id: &str) {
+        if let Some(session) = self.known.get_mut(session_id) {
+            session.watched = true;
+        }
+    }
+
+    /// Whether a watcher armed for `session_id` and the session has not
+    /// ended since.
+    #[must_use]
+    pub fn is_watched(&self, session_id: &str) -> bool {
+        self.known.get(session_id).is_some_and(|s| s.watched)
     }
 
     /// The processes running `session_id`.

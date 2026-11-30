@@ -329,6 +329,8 @@ enum Job {
     /// May a notice wait of a session from a host run? Only while the host
     /// does not run another session ([`Sessions::touch`]).
     AdmitWait(String, Host, Reply<bool>),
+    /// A watcher armed for the session ([`Sessions::set_watched`]).
+    MarkWatched(String, Reply<()>),
     /// Whether an agent session has a running host.
     SessionAlive(String, Reply<bool>),
     /// A Claude Code hook's RPC.
@@ -523,6 +525,10 @@ impl OpenWaits {
         self.arms().get(key).is_some_and(|(_, until)| *until > now)
     }
 }
+
+/// What the arm token of a `clerk hook watch` starts with: the daemon marks
+/// the session watched when it admits one.
+pub const WATCH_ARM_PREFIX: &str = "watch-";
 
 /// How long an agent's wait stays armed after one of its steps returns:
 /// longer than the gap before its next step (a claim, a print, an ack).
@@ -910,6 +916,10 @@ impl EngineHandle {
         let until = tokio::time::Instant::now() + timeout + ARM_HOLD;
         if !self.open_waits.try_arm(&key, &arm, first, until) {
             return Ok(AgentWait::Armed);
+        }
+        if arm.starts_with(WATCH_ARM_PREFIX) {
+            self.ask(|reply| Job::MarkWatched(session_id.clone(), reply))
+                .await?;
         }
         let _open = self.open_wait(&holder);
         let got = self
@@ -1347,6 +1357,10 @@ impl Engine {
                         })?)
                 });
                 let _ = reply.send(result);
+            }
+            Job::MarkWatched(session_id, reply) => {
+                self.sessions.set_watched(&session_id);
+                let _ = reply.send(Ok(()));
             }
             Job::ReportHost(session_id, host, reply) => {
                 let result = self.guarded("report_host", |engine| {

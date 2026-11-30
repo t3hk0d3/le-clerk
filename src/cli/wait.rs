@@ -40,10 +40,21 @@ const STEP: Duration = Duration::from_secs(2);
 /// `--timeout` are checked again: the long poll, its slack and a margin.
 const STEP_BOUND: Duration = Duration::from_secs(8);
 
-/// The next step after any wait that ended without leaving one armed.
-pub const ARM_AGAIN: &str = "While you are queued or hold an interruptible lease, keep one \
+/// What `clerk wait` says in a session the Stop hook watches.
+const WATCHED: &str = "The clerk's Stop hook watches this session; no `clerk wait` is needed.";
+
+/// The next step after any wait that ended without leaving one armed, in
+/// an unwatched session.
+const ARM_AGAIN: &str = "While you are queued or hold an interruptible lease, keep one \
      `clerk wait` running with the Bash tool's run_in_background (timeout 7200000); it costs \
      nothing while idle. When it completes, read its output and act on it.";
+
+/// The next step after a wait that ended: to keep one running, unless the
+/// session is `watched`, where the clerk wakes the agent.
+#[must_use]
+pub fn arm_again(watched: bool) -> &'static str {
+    if watched { WOKEN } else { ARM_AGAIN }
+}
 
 /// What an agent is told instead of arming a wait: `clerk hook watch` does
 /// it for them.
@@ -229,6 +240,9 @@ pub async fn agent(ctx: &Ctx, caller: &Caller, args: &WaitArgs) -> anyhow::Resul
         Err(DaemonError::Stopped) => return daemon_stopped(md, args),
         got => got?,
     };
+    if session_is_watched(&client, caller, session_id).await {
+        return print(md, &watched_reply());
+    }
     // This wait's arm token: its steps hold the session's one armed wait.
     let arm = ulid::Ulid::new().to_string();
     let deadline = args.timeout.map(|t| Instant::now() + t);
@@ -239,6 +253,29 @@ pub async fn agent(ctx: &Ctx, caller: &Caller, args: &WaitArgs) -> anyhow::Resul
     // expiry). Best effort: the hold lapses by itself anyway.
     let _ = client.agent_disarm(session_id, &arm).await;
     result
+}
+
+/// Whether the daemon knows a Stop hook watches `session_id`. Asked without
+/// reporting a host, so it moves nothing. A daemon that does not say, or
+/// does not answer, means not watched: the wait goes on as usual.
+async fn session_is_watched(client: &Client, caller: &Caller, session_id: &str) -> bool {
+    let brief = client
+        .clone()
+        .with_host(None)
+        .call("session_brief", caller, json!({ "session_id": session_id }))
+        .await;
+    brief.is_ok_and(|b| b["watched"] == true)
+}
+
+/// The result of a `clerk wait` in a watched session: nothing armed.
+fn watched_reply() -> Value {
+    json!({
+        "notices": [],
+        "claimed": [],
+        "watched": true,
+        "summary": [WATCHED],
+        "next": arm_again(true),
+    })
 }
 
 /// Run `steps` and print what they bring, until a batch is printed or the
@@ -290,7 +327,7 @@ async fn show_notices(
         }
         return Ok(false);
     }
-    print(md, &batch(client, caller, &notices, ARM_AGAIN).await)?;
+    print(md, &batch(client, caller, &notices, arm_again(false)).await)?;
     let all: Vec<&Value> = notices.iter().collect();
     ack(client, session_id, &all).await?;
     Ok(true)
@@ -519,7 +556,7 @@ fn follow_line(notice: &Value, claimed: Option<Result<Value, String>>) -> Value 
 
 /// A wait that ended with nothing to report.
 fn empty(summary: &[&str]) -> Value {
-    json!({ "notices": [], "claimed": [], "summary": summary, "next": ARM_AGAIN })
+    json!({ "notices": [], "claimed": [], "summary": summary, "next": arm_again(false) })
 }
 
 /// The session is no longer running in this process.

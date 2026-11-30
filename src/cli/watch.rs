@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 
 use leclerk::client::{Client, PROBE_TIMEOUT};
 use leclerk::config::Paths;
+use leclerk::engine::WATCH_ARM_PREFIX;
 use leclerk::model::{Caller, HolderRef, Host};
 use serde_json::{Value, json};
 
@@ -86,7 +87,8 @@ async fn watch(
     if holds_nothing(&mine) {
         return Ok(ExitCode::SUCCESS);
     }
-    let arm = ulid::Ulid::new().to_string();
+    // The prefix tells the daemon this arm is the session's watcher.
+    let arm = format!("{WATCH_ARM_PREFIX}{}", ulid::Ulid::new());
     // Claiming needs the host; it is only ever touched, never moved.
     let claimer = client.clone().with_host(Some(host.clone()));
     let mut steps = WaitLoop::new(&client, &caller, host, session_id, &arm, None, true)?;

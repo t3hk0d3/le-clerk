@@ -46,6 +46,7 @@ pub fn render(command: &str, value: &Value, now_ms: i64) -> String {
                 // Said in the summary ("the clerk is watching for you").
                 if let Some(m) = shown.as_object_mut() {
                     m.remove("armed");
+                    m.remove("watched");
                 }
             }
             let mut out = block(&shown, now_ms);
@@ -692,6 +693,13 @@ mod tests {
         let md = render("leases", &v, NOW);
         assert!(!md.contains("armed"), "{md}");
         assert!(md.contains("the clerk starts watching"), "{md}");
+    }
+
+    #[test]
+    fn the_watched_flag_is_not_a_field() {
+        let v = json!({"leases": [], "requests": [], "armed": true, "watched": true});
+        let md = render("leases", &v, NOW);
+        assert!(!md.contains("watched"), "{md}");
     }
 
     #[test]

@@ -1095,6 +1095,124 @@ mod cli {
                 }
             }
 
+            mod on_a_watched_session_running_clerk_wait {
+                use super::*;
+
+                const NO_WAIT_NEEDED: &str =
+                    "The clerk's Stop hook watches this session; no `clerk wait` is needed.";
+
+                #[test]
+                fn exits_0_at_once_saying_no_clerk_wait_is_needed() {
+                    let env = Env::new();
+                    seed(&env);
+                    let host = Host::spawn();
+                    holds(&env, "s1", &host);
+                    let mut watch = Watch::start(&env, "s1", &host, false);
+                    until_armed(&env, "s1", &host);
+                    let started = Instant::now();
+                    let (body, code) = agent(&env, "s1", &host, &["wait"]);
+                    assert_eq!(code, Some(0), "{body}");
+                    assert!(started.elapsed() < Duration::from_secs(4), "{body}");
+                    assert_eq!(body["summary"][0], NO_WAIT_NEEDED, "{body}");
+                    assert!(watch.running());
+                }
+
+                #[test]
+                fn arms_nothing_and_leaves_the_watcher_its_arm() {
+                    let env = Env::new();
+                    seed(&env);
+                    let host = Host::spawn();
+                    holds(&env, "s1", &host);
+                    let mut watch = Watch::start(&env, "s1", &host, false);
+                    until_armed(&env, "s1", &host);
+                    let (body, _) = agent(&env, "s1", &host, &["wait", "--follow"]);
+                    assert!(body.get("armed").is_none(), "{body}");
+                    assert!(armed(&env, "s1", &host));
+                    assert!(watch.running());
+                }
+
+                #[test]
+                fn says_the_clerk_wakes_the_agent() {
+                    let env = Env::new();
+                    seed(&env);
+                    let host = Host::spawn();
+                    holds(&env, "s1", &host);
+                    let _watch = Watch::start(&env, "s1", &host, false);
+                    until_armed(&env, "s1", &host);
+                    let (body, _) = agent(&env, "s1", &host, &["wait"]);
+                    let next = body["next"].as_str().unwrap();
+                    assert!(next.contains("wakes you"), "{body}");
+                    assert!(!next.contains("keep one"), "{body}");
+                }
+            }
+
+            mod on_an_unwatched_session_running_clerk_wait {
+                use super::*;
+
+                #[test]
+                fn waits_and_tells_the_agent_to_keep_one_running() {
+                    let env = Env::new();
+                    seed(&env);
+                    let host = Host::spawn();
+                    holds(&env, "s1", &host);
+                    let (body, code) = agent(&env, "s1", &host, &["wait", "--timeout", "1s"]);
+                    assert_eq!(code, Some(0), "{body}");
+                    assert_eq!(
+                        body["summary"][0], "No notices arrived before --timeout.",
+                        "{body}"
+                    );
+                    assert!(
+                        body["next"].as_str().unwrap().contains("keep one"),
+                        "{body}"
+                    );
+                }
+            }
+
+            mod on_leases_mine {
+                use super::*;
+
+                fn watched(env: &Env, session: &str, host: &Host) -> Value {
+                    agent(env, session, host, &["leases", "--mine"]).0["watched"].clone()
+                }
+
+                #[test]
+                fn reports_watched_true_while_a_watcher_is_armed() {
+                    let env = Env::new();
+                    seed(&env);
+                    let host = Host::spawn();
+                    holds(&env, "s1", &host);
+                    let _watch = Watch::start(&env, "s1", &host, false);
+                    until_armed(&env, "s1", &host);
+                    assert_eq!(watched(&env, "s1", &host), json!(true));
+                }
+
+                #[test]
+                fn reports_watched_false_without_a_watcher() {
+                    let env = Env::new();
+                    seed(&env);
+                    let host = Host::spawn();
+                    holds(&env, "s1", &host);
+                    assert_eq!(watched(&env, "s1", &host), json!(false));
+                }
+
+                #[test]
+                fn the_new_session_after_clear_is_not_watched() {
+                    let env = Env::new();
+                    seed(&env);
+                    let host = Host::spawn();
+                    holds(&env, "old", &host);
+                    let watch = Watch::start(&env, "old", &host, false);
+                    until_armed(&env, "old", &host);
+                    let end = input("session-end", "old", &json!({ "reason": "clear" }));
+                    run_hook(env.home(), "session-end", &end, Some(host.pid()));
+                    let start = input("session-start", "new", &json!({ "source": "clear" }));
+                    run_hook(env.home(), "session-start", &start, Some(host.pid()));
+                    drop(watch);
+                    holds(&env, "new", &host);
+                    assert_eq!(watched(&env, "new", &host), json!(false));
+                }
+            }
+
             mod on_an_expiry_warning {
                 use super::*;
 

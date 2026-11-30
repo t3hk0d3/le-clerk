@@ -1301,8 +1301,8 @@ pub struct SessionEndArgs {
 /// the liveness record, so they are not [`Command`]s.
 #[derive(Debug, Clone)]
 pub enum HookCommand {
-    /// The session's live leases, queued requests, open waits and the
-    /// pending notices no hook has shown.
+    /// The session's live leases, queued requests, open waits, whether a
+    /// watcher watches it, and the pending notices no hook has shown.
     SessionBrief(HookSessionArgs),
     /// Mark notices shown by a hook; they stay pending.
     MarkNoticesShown(MarkShownArgs),
@@ -1397,6 +1397,7 @@ impl HookCommand {
                         "leases": leases,
                         "requests": requests,
                         "interruptible": interruptible,
+                        "watched": sessions.is_watched(&a.session_id),
                         "open_waits": 0,
                         "unshown": unshown,
                     }),
