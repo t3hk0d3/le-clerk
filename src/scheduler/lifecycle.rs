@@ -25,6 +25,11 @@ use crate::store::leases::{self, LeaseRow};
 use crate::store::notices::{Notice, NoticeKind};
 use crate::store::{StoreError, Tx, audit};
 
+/// What an expiry warning says of a lease that stays past its end while
+/// nobody waits for its unit.
+const UNCONTENDED: &str = "nobody is waiting, so it stays yours past its end; extend only if the \
+                           clerk tells you someone is waiting";
+
 /// How a cleaning lease's holder finished.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -349,14 +354,26 @@ impl Scheduler {
         if ends_at <= self.now() && process.is_none() {
             return Ok(());
         }
-        let action = match process {
-            Some(p) => format!(
+        // A lease that soft expiry keeps past its end says so while nobody
+        // waits; a person's or CLI process's own lease expires on time.
+        let uncontended = Self::stays_past_end(tx, lease)? && !Self::has_waiter(tx, lease)?;
+        let action = match (process, uncontended) {
+            (Some(p), true) => format!(
+                "Lease {0}, held by process pid {1} ({2}), reaches its end; {UNCONTENDED}. \
+                 `clerk release {0}` once the bench is done.",
+                lease.id, p.pid, p.command
+            ),
+            (Some(p), false) => format!(
                 "Lease {0}, held by process pid {1} ({2}), reaches its end; it stays held while \
                  the process runs. `clerk extend {0} --for <d>` if the bench needs longer, or \
                  `clerk release {0}` once it is done.",
                 lease.id, p.pid, p.command
             ),
-            None => format!(
+            (None, true) => format!(
+                "Lease {} expires soon; {UNCONTENDED}. Release it when you are done.",
+                lease.id
+            ),
+            (None, false) => format!(
                 "Lease {} expires soon; extend it if you need more time, or wrap up and release \
                  it.",
                 lease.id

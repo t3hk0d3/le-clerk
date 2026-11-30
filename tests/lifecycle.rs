@@ -2820,7 +2820,7 @@ mod process_held {
                     let told: Vec<Notice> = f
                         .notices_of(&s1().holder, NoticeKind::ExpiryWarning)
                         .into_iter()
-                        .filter(|n| n.action.contains("someone is waiting"))
+                        .filter(|n| n.action.contains("past its end and someone is waiting"))
                         .collect();
                     assert_eq!(told.len(), 1, "{told:?}");
                     assert_eq!(told[0].lease_id.as_ref(), Some(&lease));
@@ -2837,7 +2837,7 @@ mod process_held {
                     let told = f
                         .notices_of(&s1().holder, NoticeKind::ExpiryWarning)
                         .into_iter()
-                        .filter(|n| n.action.contains("someone is waiting"))
+                        .filter(|n| n.action.contains("past its end and someone is waiting"))
                         .count();
                     assert_eq!(told, 1);
                 }
@@ -2859,7 +2859,7 @@ mod process_held {
                     let told = f
                         .notices_of(&s1().holder, NoticeKind::ExpiryWarning)
                         .into_iter()
-                        .filter(|n| n.action.contains("someone is waiting"))
+                        .filter(|n| n.action.contains("past its end and someone is waiting"))
                         .count();
                     assert_eq!(told, 1);
                 }
@@ -3154,6 +3154,88 @@ mod process_held {
                 let mine = f.store.tx(|tx| f.sched.my_leases(tx, &s1())).unwrap();
                 assert_eq!(mine.leases.len(), 1);
                 assert_eq!(mine.leases[0].id, lease);
+            }
+        }
+    }
+
+    mod warn {
+        use super::*;
+
+        mod with_nobody_waiting {
+            use super::*;
+
+            const UNCONTENDED: &str = "nobody is waiting, so it stays yours past its end; \
+                                           extend only if the clerk tells you someone is waiting";
+
+            fn warned_action(f: &mut Fixture, who: &HolderRef) -> String {
+                f.at(T0 + 8 * MIN_MS);
+                f.tick();
+                f.notices_of(who, NoticeKind::ExpiryWarning)[0]
+                    .action
+                    .clone()
+            }
+
+            #[test]
+            fn an_agent_sessions_action_says_it_stays_past_its_end() {
+                let mut f = fixture();
+                f.seed("board", &["u1"]);
+                f.grant(
+                    &agent_in("s1", "/work/alpha"),
+                    req("board", 10 * MIN, Priority::Normal, "x"),
+                );
+                let action = warned_action(&mut f, &agent_in("s1", "/work/alpha").holder);
+                assert!(action.contains(UNCONTENDED), "{action}");
+            }
+
+            #[test]
+            fn a_process_held_leases_action_says_it_stays_past_its_end() {
+                let mut f = fixture();
+                f.host_alive("s1");
+                let (lease, _bench) = handed(&mut f);
+                let action = warned_action(&mut f, &s1().holder);
+                assert!(action.contains(UNCONTENDED), "{action}");
+                assert!(action.contains(lease.as_str()), "{action}");
+            }
+
+            #[test]
+            fn a_users_action_keeps_the_extend_it_text() {
+                let mut f = fixture();
+                f.seed("board", &["u1"]);
+                f.grant(&caller("a"), req("board", 10 * MIN, Priority::Normal, "x"));
+                let action = warned_action(&mut f, &holder("a"));
+                assert!(action.contains("expires soon"), "{action}");
+                assert!(!action.contains("nobody is waiting"), "{action}");
+            }
+        }
+
+        mod with_someone_waiting {
+            use super::*;
+
+            #[test]
+            fn an_agent_sessions_action_is_as_before() {
+                let mut f = fixture();
+                f.seed("board", &["u1"]);
+                let a = agent_in("s1", "/work/alpha");
+                f.grant(&a, req("board", 10 * MIN, Priority::Normal, "x"));
+                f.queue(&caller("w"), req("board", MIN, Priority::Normal, "next"));
+                f.at(T0 + 8 * MIN_MS);
+                f.tick();
+                let n = &f.notices_of(&a.holder, NoticeKind::ExpiryWarning)[0];
+                assert!(n.action.contains("expires soon"), "{}", n.action);
+                assert!(!n.action.contains("nobody is waiting"), "{}", n.action);
+            }
+
+            #[test]
+            fn a_process_held_leases_action_is_as_before() {
+                let mut f = fixture();
+                f.host_alive("s1");
+                let _handed = handed(&mut f);
+                f.queue(&caller("w"), req("board", MIN, Priority::Normal, "next"));
+                f.at(T0 + 8 * MIN_MS);
+                f.tick();
+                let n = &f.notices_of(&s1().holder, NoticeKind::ExpiryWarning)[0];
+                assert!(n.action.contains("the bench needs longer"), "{}", n.action);
+                assert!(!n.action.contains("nobody is waiting"), "{}", n.action);
             }
         }
     }

@@ -3517,6 +3517,33 @@ mod cli {
             );
         }
 
+        mod as_an_agent {
+            use super::*;
+
+            #[test]
+            fn next_adds_no_need_to_extend_again() {
+                let env = Env::new();
+                seed(&env, "board", "k1");
+                let dir = env.dir("alpha");
+                let lease = lease_of(&json_of(
+                    env.agent("sess-1", &dir)
+                        .args(["acquire", "board", "--for", "10m"]),
+                ));
+                let body = json_of(
+                    env.agent("sess-1", &dir)
+                        .args(["extend", &lease, "--for", "1h"]),
+                );
+                let next = body["next"].as_str().unwrap();
+                assert!(next.contains("clerk release"), "{next}");
+                assert!(
+                    next.contains(
+                        "No need to extend again unless the clerk tells you someone is waiting."
+                    ),
+                    "{next}"
+                );
+            }
+        }
+
         mod on_higher_priority_waiter {
             use super::*;
 

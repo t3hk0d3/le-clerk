@@ -708,7 +708,10 @@ pub fn note(command: &str, v: &Value) -> (Vec<String>, String) {
         ),
         "extend" => (
             vec![format!("Lease {lease} now ends {}.", time(&v["ends_at"]))],
-            format!("`clerk release {lease}` when you are done."),
+            format!(
+                "`clerk release {lease}` when you are done. No need to extend again unless the \
+                 clerk tells you someone is waiting."
+            ),
         ),
         "interruptible" => (
             vec![format!(
