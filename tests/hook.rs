@@ -1146,6 +1146,38 @@ mod cli {
                 }
             }
 
+            mod on_a_watcher_turned_away_by_a_running_clerk_wait {
+                use super::*;
+
+                const NO_WAIT_NEEDED: &str =
+                    "The clerk's Stop hook watches this session; no `clerk wait` is needed.";
+
+                #[test]
+                fn the_next_clerk_wait_says_no_wait_is_needed() {
+                    let env = Env::new();
+                    seed(&env);
+                    let host = Host::spawn();
+                    holds(&env, "s1", &host);
+                    let mut plain = Command::new(env!("CARGO_BIN_EXE_clerk"))
+                        .args(["--json", "wait"])
+                        .env("CLERK_HOME", env.home())
+                        .env(SESSION_VAR, "s1")
+                        .env(CLAUDE_PID, host.pid().to_string())
+                        .current_dir(env.dir("p"))
+                        .stdout(Stdio::null())
+                        .spawn()
+                        .unwrap();
+                    until_armed(&env, "s1", &host);
+                    let watch = Watch::start(&env, "s1", &host, false);
+                    assert_quiet(&watch.finish());
+                    let (body, code) = agent(&env, "s1", &host, &["wait", "--timeout", "1s"]);
+                    let _ = plain.kill();
+                    let _ = plain.wait();
+                    assert_eq!(code, Some(0), "{body}");
+                    assert_eq!(body["summary"][0], NO_WAIT_NEEDED, "{body}");
+                }
+            }
+
             mod on_an_unwatched_session_running_clerk_wait {
                 use super::*;
 

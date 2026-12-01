@@ -915,12 +915,15 @@ impl EngineHandle {
         let key = holder_key(&holder);
         let timeout = timeout.min(MAX_WAIT);
         let until = tokio::time::Instant::now() + timeout + ARM_HOLD;
-        if !self.open_waits.try_arm(&key, &arm, first, until) {
-            return Ok(AgentWait::Armed);
-        }
+        let armed = self.open_waits.try_arm(&key, &arm, first, until);
+        // A watcher turned away by another wait still shows the plugin's
+        // Stop hook is installed: the session is watched all the same.
         if arm.starts_with(WATCH_ARM_PREFIX) {
             self.ask(|reply| Job::MarkWatched(session_id.clone(), reply))
                 .await?;
+        }
+        if !armed {
+            return Ok(AgentWait::Armed);
         }
         let _open = self.open_wait(&holder);
         let got = self

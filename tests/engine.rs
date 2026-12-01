@@ -312,7 +312,7 @@ mod engine {
             use super::*;
 
             #[tokio::test]
-            async fn watched_stays_false() {
+            async fn the_session_is_marked_watched() {
                 let (h, _clock) = spawn();
                 h.agent_wait("s1".into(), me(), STEP, true, "arm-a".into())
                     .await
@@ -322,7 +322,7 @@ mod engine {
                     .await
                     .unwrap();
                 assert_eq!(got, leclerk::engine::AgentWait::Armed);
-                assert_eq!(watched(&h, "s1").await, json!(false));
+                assert_eq!(watched(&h, "s1").await, json!(true));
             }
         }
 
