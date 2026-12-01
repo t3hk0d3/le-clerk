@@ -108,12 +108,12 @@ fn skill_file(file: &str) -> String {
     fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
 }
 
-/// The YAML frontmatter of a SKILL.md (first line `---`) and its body.
 /// `text` with every run of whitespace as one space, so a phrase may wrap.
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// The YAML frontmatter of a SKILL.md (first line `---`) and its body.
 fn frontmatter(text: &str) -> (Value, String) {
     let rest = text
         .strip_prefix("---\n")
@@ -418,6 +418,33 @@ mod plugin {
                 !text.contains("Extend if you still need it"),
                 "SKILL.md still tells every holder to extend"
             );
+        }
+
+        #[test]
+        fn never_says_to_extend_on_an_expiry_warning_without_a_waiter() {
+            for file in ["SKILL.md", "leasing.md"] {
+                let text = skill_file(file);
+                // A bullet, a paragraph or a fenced example is one item.
+                let mut items = vec![String::new()];
+                for line in text.lines() {
+                    if line.trim().is_empty() || line.starts_with("- ") || line.starts_with("```")
+                    {
+                        items.push(String::new());
+                    }
+                    let item = items.last_mut().unwrap();
+                    item.push_str(line);
+                    item.push(' ');
+                }
+                for item in items.iter().map(|i| one_line(i)) {
+                    let lower = item.to_lowercase();
+                    if lower.contains("expiry") && lower.contains("clerk extend") {
+                        assert!(
+                            lower.contains("someone is waiting"),
+                            "{file} says to extend on an expiry warning: {item}"
+                        );
+                    }
+                }
+            }
         }
 
         #[test]

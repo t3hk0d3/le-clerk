@@ -74,8 +74,10 @@ now hold (claimed for you). Act on it.
 
 ## While you hold it
 
-- **Expiry warning:** `clerk extend <lease> --for 15m` before the end.
-  An extension may be refused when someone with higher priority waits.
+- **Expiry warning:** if it says someone is waiting, `clerk extend <lease>
+  --for 15m` before the end, or finish up; if it says nobody waits, do
+  nothing. An extension may be refused when someone with higher priority
+  waits.
 - **Past your end:** with nobody waiting, you keep the lease. No extension
   is needed while nobody waits: extend only when the clerk tells you someone
   does. Once someone queues for the unit you get a cleanup window; if you

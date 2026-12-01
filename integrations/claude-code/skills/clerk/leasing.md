@@ -49,7 +49,9 @@ purpose, the deadline, and the expected action. The kind is printed after
 - `queue_dropped`: your request is gone (your offer lapsed, the resource was
   removed, or the holder went away). Acquire again if you still need it.
 - `position_changed`: nothing to do.
-- `expiry_warning`: `clerk extend <lease> --for <d>` or finish up.
+- `expiry_warning`: when it says someone is waiting, `clerk extend <lease>
+  --for <d>` or finish up; when nobody waits the lease stays yours, so do
+  nothing.
 - `cleanup_window_started`: your lease is ending (expired, released or
   overridden). Clean up as the usage says, then `clerk confirm <lease> clean`.
 - `cleanup_ending`: confirm cleanup now, or `clerk extend <lease> --cleanup`
@@ -125,8 +127,7 @@ clerk resources --tag esp32c6
   -> c6-boards (2 units, 1 free)
 clerk acquire c6-boards --for 30m --purpose "flash and test the OTA path"
   -> granted c6-a, usage: flash with `idf.py -p /dev/serial/by-id/usb-Espressif_..._AA-if00 flash`; clean = erase
-... work; before a tool call the clerk shows an expiry warning ...
-clerk extend lse_... --for 15m
+... work; the clerk shows an expiry warning saying nobody is waiting: nothing to do ...
 ... done; erase flash as the usage says ...
 clerk release lse_...
 ```
