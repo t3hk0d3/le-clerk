@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::UnitSettings;
 
-pub use device::{DeviceIdentity, NodeKind, UsbId};
+pub use device::{DeviceIdentity, NodeKind, UsbId, is_usb_without_serial};
 pub use generic::GenericIdentity;
 pub use service::{HostClass, ServiceIdentity};
 

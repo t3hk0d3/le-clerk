@@ -226,6 +226,7 @@ impl From<InventoryError> for ApiError {
             | InventoryError::LinkConflict { .. } => ErrorKind::Conflict,
             InventoryError::InvalidId(_)
             | InventoryError::InvalidSettings { .. }
+            | InventoryError::AmbiguousPath { .. }
             | InventoryError::InvalidText(_)
             | InventoryError::InvalidTag(_)
             | InventoryError::ConflictingTagEdit { .. } => ErrorKind::Invalid,

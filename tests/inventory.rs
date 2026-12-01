@@ -2156,6 +2156,249 @@ mod duplicate_handling {
     }
 }
 
+/// Fake sysfs where char device 1:3 (`/dev/null`) sits on a USB device,
+/// with `serial` when given.
+fn usb_sysfs(dir: &Path, serial: Option<&str>) -> PathBuf {
+    let sysfs = dir.join("sys");
+    let usb = sysfs.join("devices/usb1/1-1");
+    let tty = usb.join("1-1:1.0/ttyUSB");
+    std::fs::create_dir_all(&tty).unwrap();
+    std::fs::write(usb.join("idVendor"), "1a86\n").unwrap();
+    std::fs::write(usb.join("idProduct"), "7523\n").unwrap();
+    if let Some(s) = serial {
+        std::fs::write(usb.join("serial"), format!("{s}\n")).unwrap();
+    }
+    std::fs::create_dir_all(sysfs.join("dev/char")).unwrap();
+    std::os::unix::fs::symlink(&tty, sysfs.join("dev/char/1:3")).unwrap();
+    sysfs
+}
+
+/// Links `<dir>/dev/serial/<kind>/<name>` to `/dev/null` (char device 1:3).
+fn serial_link(dir: &Path, kind: &str, name: &str) -> PathBuf {
+    let parent = dir.join("dev/serial").join(kind);
+    std::fs::create_dir_all(&parent).unwrap();
+    let link = parent.join(name);
+    std::os::unix::fs::symlink("/dev/null", &link).unwrap();
+    link
+}
+
+mod unit_add_and_update_device_path {
+    use super::*;
+
+    struct Env {
+        dir: TempDir,
+        inv: Inventory,
+        store: Store,
+    }
+
+    fn env(serial: Option<&str>) -> Env {
+        let dir = TempDir::new().unwrap();
+        let sysfs = usb_sysfs(dir.path(), serial);
+        let inv = Inventory::with_sysfs(Arc::new(ManualClock::new(1)), sysfs);
+        let mut store = Store::open_in_memory().unwrap();
+        store
+            .tx(|tx| inv.create_resource(tx, &caller(None), &new_device("d", Scope::User)))
+            .unwrap();
+        Env { dir, inv, store }
+    }
+
+    impl Env {
+        fn add(&mut self, id: &str, path: &Path) -> Result<(), InventoryError> {
+            let (inv, who) = (&self.inv, caller(None));
+            self.store
+                .tx(|tx| inv.add_unit(tx, &who, &rid("d"), &new_unit(id, path.to_str().unwrap())))
+                .map(|_| ())
+        }
+
+        fn update(&mut self, id: &str, path: &Path) -> Result<(), InventoryError> {
+            let (inv, who) = (&self.inv, caller(None));
+            let change = UnitPatch {
+                settings: Some(device_settings(path.to_str().unwrap())),
+                description: None,
+            };
+            self.store
+                .tx(|tx| inv.update_unit(tx, &who, &rid("d"), &uid(id), change))
+                .map(|_| ())
+        }
+
+        fn unit_count(&mut self) -> usize {
+            let (inv, who) = (&self.inv, caller(None));
+            self.store
+                .tx(|tx| inv.get_resource(tx, &who, &rid("d")))
+                .unwrap()
+                .units
+                .len()
+        }
+    }
+
+    fn refused(r: Result<(), InventoryError>) -> (PathBuf, Option<PathBuf>) {
+        match r {
+            Err(InventoryError::AmbiguousPath { path, suggested }) => (path, suggested),
+            other => panic!("expected AmbiguousPath, got {other:?}"),
+        }
+    }
+
+    mod on_a_by_id_path_whose_device_has_no_usb_serial {
+        use super::*;
+
+        #[test]
+        fn add_refuses_ambiguous_path_naming_the_path() {
+            let mut e = env(None);
+            let by_id = serial_link(e.dir.path(), "by-id", "usb-1a86_USB_Serial-if00");
+            let (path, _) = refused(e.add("u1", &by_id));
+            assert_eq!(path, by_id);
+        }
+
+        #[test]
+        fn add_suggests_the_by_path_link_of_the_same_node() {
+            let mut e = env(None);
+            let by_id = serial_link(e.dir.path(), "by-id", "usb-1a86_USB_Serial-if00");
+            let by_path = serial_link(
+                e.dir.path(),
+                "by-path",
+                "pci-0000:00:14.0-usb-0:1:1.0-port0",
+            );
+            let (_, suggested) = refused(e.add("u1", &by_id));
+            assert_eq!(suggested, Some(by_path));
+        }
+
+        #[test]
+        fn add_suggests_the_first_by_path_link_by_name() {
+            let mut e = env(None);
+            let by_id = serial_link(e.dir.path(), "by-id", "x");
+            serial_link(e.dir.path(), "by-path", "b-link");
+            let first = serial_link(e.dir.path(), "by-path", "a-link");
+            let (_, suggested) = refused(e.add("u1", &by_id));
+            assert_eq!(suggested, Some(first));
+        }
+
+        #[test]
+        fn add_suggests_nothing_when_no_by_path_link_exists() {
+            let mut e = env(None);
+            let by_id = serial_link(e.dir.path(), "by-id", "x");
+            let (_, suggested) = refused(e.add("u1", &by_id));
+            assert_eq!(suggested, None);
+        }
+
+        #[test]
+        fn add_writes_no_unit() {
+            let mut e = env(None);
+            let by_id = serial_link(e.dir.path(), "by-id", "x");
+            let _ = e.add("u1", &by_id);
+            assert_eq!(e.unit_count(), 0);
+        }
+
+        #[test]
+        fn update_to_it_refuses_and_keeps_the_old_path() {
+            let mut e = env(None);
+            let plain = e.dir.path().join("tty0");
+            std::fs::write(&plain, "").unwrap();
+            e.add("u1", &plain).unwrap();
+            let by_id = serial_link(e.dir.path(), "by-id", "x");
+            let by_path = serial_link(e.dir.path(), "by-path", "p");
+            let (path, suggested) = refused(e.update("u1", &by_id));
+            assert_eq!((path, suggested), (by_id, Some(by_path)));
+            let (inv, who) = (&e.inv, caller(None));
+            let got = e
+                .store
+                .tx(|tx| inv.get_resource(tx, &who, &rid("d")))
+                .unwrap();
+            assert_eq!(
+                got.units[0].settings,
+                device_settings(plain.to_str().unwrap())
+            );
+        }
+    }
+
+    mod on_a_by_id_path_with_a_usb_serial {
+        use super::*;
+
+        #[test]
+        fn add_is_accepted() {
+            let mut e = env(Some("A1B2"));
+            let by_id = serial_link(e.dir.path(), "by-id", "usb-1a86_USB_Serial_A1B2-if00");
+            e.add("u1", &by_id).unwrap();
+            assert_eq!(e.unit_count(), 1);
+        }
+
+        #[test]
+        fn update_is_accepted() {
+            let mut e = env(Some("A1B2"));
+            let plain = e.dir.path().join("tty0");
+            std::fs::write(&plain, "").unwrap();
+            e.add("u1", &plain).unwrap();
+            let by_id = serial_link(e.dir.path(), "by-id", "x");
+            e.update("u1", &by_id).unwrap();
+        }
+    }
+
+    mod on_a_by_path_path_whose_device_has_no_usb_serial {
+        use super::*;
+
+        #[test]
+        fn add_is_accepted() {
+            let mut e = env(None);
+            let by_path = serial_link(e.dir.path(), "by-path", "p");
+            e.add("u1", &by_path).unwrap();
+            assert_eq!(e.unit_count(), 1);
+        }
+    }
+
+    mod on_another_path_whose_device_has_no_usb_serial {
+        use super::*;
+
+        #[test]
+        fn add_is_accepted() {
+            let mut e = env(None);
+            let other = serial_link(e.dir.path(), "elsewhere", "x");
+            e.add("u1", &other).unwrap();
+        }
+
+        #[test]
+        fn add_of_a_regular_file_under_by_id_is_accepted() {
+            let mut e = env(None);
+            let parent = e.dir.path().join("dev/serial/by-id");
+            std::fs::create_dir_all(&parent).unwrap();
+            let file = parent.join("x");
+            std::fs::write(&file, "").unwrap();
+            e.add("u1", &file).unwrap();
+        }
+    }
+
+    mod on_a_by_id_path_that_does_not_exist {
+        use super::*;
+
+        #[test]
+        fn add_is_accepted() {
+            let mut e = env(None);
+            let missing = e.dir.path().join("dev/serial/by-id/gone");
+            e.add("u1", &missing).unwrap();
+            assert_eq!(e.unit_count(), 1);
+        }
+    }
+
+    mod on_an_update_that_leaves_the_path_alone {
+        use super::*;
+
+        #[test]
+        fn is_accepted_for_a_serial_less_by_id_unit_registered_earlier() {
+            let mut e = env(Some("A1B2"));
+            let by_id = serial_link(e.dir.path(), "by-id", "x");
+            e.add("u1", &by_id).unwrap();
+            // The adapter's serial is gone now (existing units are not changed).
+            std::fs::remove_file(e.dir.path().join("sys/devices/usb1/1-1/serial")).unwrap();
+            let (inv, who) = (&e.inv, caller(None));
+            let patch = UnitPatch {
+                settings: None,
+                description: Some("renamed".into()),
+            };
+            e.store
+                .tx(|tx| inv.update_unit(tx, &who, &rid("d"), &uid("u1"), patch))
+                .unwrap();
+        }
+    }
+}
+
 mod update_unit_exclude_self {
     use super::*;
 

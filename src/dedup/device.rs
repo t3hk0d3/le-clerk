@@ -84,20 +84,31 @@ impl DeviceIdentity {
     }
 }
 
+/// What the sysfs walk for a node found.
+enum UsbWalk {
+    /// No USB device above the node (or no sysfs entry for it).
+    NotUsb,
+    /// A USB device without a `serial`.
+    NoSerial,
+    /// A USB device with a serial.
+    Found(UsbId),
+}
+
 /// Walks up from `<sysfs>/dev/{char,block}/<major>:<minor>`, never leaving the
 /// sysfs root. The first ancestor with `bInterfaceNumber` gives the interface;
 /// the first ancestor with both `idVendor` and `idProduct` is the USB device
-/// and ends the walk. Without a `serial` there, the result is `None` (a hub's
+/// and ends the walk. Without a `serial` there, the device has none (a hub's
 /// serial further up must not be inherited).
-fn usb_lookup(sysfs_root: &Path, kind: NodeKind, rdev: u64) -> Option<UsbId> {
+fn usb_walk(sysfs_root: &Path, kind: NodeKind, rdev: u64) -> UsbWalk {
     let (major, minor) = (libc::major(rdev), libc::minor(rdev));
     let sub = match kind {
         NodeKind::Char => "char",
         NodeKind::Block => "block",
     };
     let link = sysfs_root.join(format!("dev/{sub}/{major}:{minor}"));
-    let mut dir = fs::canonicalize(link).ok()?;
-    let root = fs::canonicalize(sysfs_root).ok()?;
+    let (Ok(mut dir), Ok(root)) = (fs::canonicalize(link), fs::canonicalize(sysfs_root)) else {
+        return UsbWalk::NotUsb;
+    };
     let mut interface = None;
     while dir.starts_with(&root) && dir != root {
         let read = |name: &str| {
@@ -109,19 +120,48 @@ fn usb_lookup(sysfs_root: &Path, kind: NodeKind, rdev: u64) -> Option<UsbId> {
             interface = read("bInterfaceNumber");
         }
         if let (Some(vendor), Some(product)) = (read("idVendor"), read("idProduct")) {
-            let serial = read("serial")?;
-            return Some(UsbId {
-                vendor,
-                product,
-                serial,
-                interface,
-            });
+            return match read("serial") {
+                Some(serial) => UsbWalk::Found(UsbId {
+                    vendor,
+                    product,
+                    serial,
+                    interface,
+                }),
+                None => UsbWalk::NoSerial,
+            };
         }
         if !dir.pop() {
             break;
         }
     }
-    None
+    UsbWalk::NotUsb
+}
+
+/// The USB identity of a node, `None` without a USB device or a serial.
+fn usb_lookup(sysfs_root: &Path, kind: NodeKind, rdev: u64) -> Option<UsbId> {
+    match usb_walk(sysfs_root, kind, rdev) {
+        UsbWalk::Found(id) => Some(id),
+        UsbWalk::NotUsb | UsbWalk::NoSerial => None,
+    }
+}
+
+/// Whether `path` is a device node of a USB device that has no serial number
+/// (idVendor and idProduct found on the sysfs walk, no `serial` there). A
+/// missing path, a non-device file or a node without a USB device is not.
+#[must_use]
+pub fn is_usb_without_serial(path: &Path, sysfs_root: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    let ft = meta.file_type();
+    let kind = if ft.is_char_device() {
+        NodeKind::Char
+    } else if ft.is_block_device() {
+        NodeKind::Block
+    } else {
+        return false;
+    };
+    matches!(usb_walk(sysfs_root, kind, meta.rdev()), UsbWalk::NoSerial)
 }
 
 /// Signals in priority order: USB id (vendor, product, serial, interface), device number, inode, path.

@@ -104,6 +104,10 @@ pub fn after_error(code: &str) -> String {
         "ambiguous_duplicate" => {
             "Check which of the units the details list is this thing, or ask the user."
         }
+        "ambiguous_path" => {
+            "Run it again with `--path` set to the /dev/serial/by-path/… link the message names \
+             (`ls -l /dev/serial/by-path/` lists them when it names none), or ask the user."
+        }
         "override_required" => {
             "Ask the user whether to take it anyway; only with their word, run it again with \
              --override \"<their reason>\"."
@@ -912,6 +916,7 @@ mod tests {
     fn duplicate_and_override_errors_get_their_own_next_step() {
         assert!(after_error("duplicate_in_scope").contains("existing"));
         assert!(after_error("ambiguous_duplicate").contains("ask the user"));
+        assert!(after_error("ambiguous_path").contains("/dev/serial/by-path/"));
         assert!(after_error("override_required").contains("--override"));
         assert!(after_error("extend_refused").contains("release"));
         assert!(after_error("device_absent").contains("tell the user"));

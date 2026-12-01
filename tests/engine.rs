@@ -2336,6 +2336,27 @@ mod api_error {
         }
 
         #[test]
+        fn ambiguous_path_carries_the_suggested_path_when_known() {
+            let e = InventoryError::AmbiguousPath {
+                path: "/dev/serial/by-id/x".into(),
+                suggested: Some("/dev/serial/by-path/p".into()),
+            };
+            assert_eq!(
+                details(e),
+                Some(json!({"suggested_path": "/dev/serial/by-path/p"}))
+            );
+        }
+
+        #[test]
+        fn ambiguous_path_carries_no_details_without_a_suggestion() {
+            let e = InventoryError::AmbiguousPath {
+                path: "/dev/serial/by-id/x".into(),
+                suggested: None,
+            };
+            assert_eq!(details(e), None);
+        }
+
+        #[test]
         fn import_clash_carries_ids() {
             let e = AdminError::ImportClash {
                 ids: vec!["board (user)".into()],

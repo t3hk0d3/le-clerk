@@ -271,6 +271,7 @@ fn exit_for(code: &str) -> u8 {
         | "invalid_argument"
         | "invalid_id"
         | "invalid_settings"
+        | "ambiguous_path"
         | "invalid_tag"
         | "too_many_tags"
         | "conflicting_tag_edit"
@@ -558,6 +559,7 @@ mod tests {
                     "invalid_argument",
                     "invalid_id",
                     "invalid_settings",
+                    "ambiguous_path",
                     "invalid_tag",
                     "too_many_tags",
                     "conflicting_tag_edit",

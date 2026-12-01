@@ -5,7 +5,8 @@
 //! its working directory into `Caller::project` before calling in.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::Serialize;
@@ -194,6 +195,19 @@ pub enum InventoryError {
         /// The live leases on the groups being joined.
         leases: Vec<LeaseId>,
     },
+    /// A `/dev/serial/by-id/` path whose USB adapter has no serial number:
+    /// every adapter of that model shares the name.
+    #[error(
+        "adapters without a serial number share this by-id name, so it may point at another \
+         board: register the device by its /dev/serial/by-path/… link{}",
+        .suggested.as_ref().map_or_else(String::new, |p| format!(" ({})", p.display()))
+    )]
+    AmbiguousPath {
+        /// The path that was refused.
+        path: PathBuf,
+        /// A by-path link to the same node, when there is one.
+        suggested: Option<PathBuf>,
+    },
     /// Storage failed.
     #[error(transparent)]
     Store(#[from] StoreError),
@@ -214,6 +228,7 @@ impl ErrorCode for InventoryError {
             InventoryError::DuplicateInScope { .. } => "duplicate_in_scope",
             InventoryError::AmbiguousDuplicate { .. } => "ambiguous_duplicate",
             InventoryError::LinkConflict { .. } => "link_conflict",
+            InventoryError::AmbiguousPath { .. } => "ambiguous_path",
             InventoryError::Store(e) => e.code(),
         }
     }
@@ -239,6 +254,10 @@ impl ErrorCode for InventoryError {
             }),
             InventoryError::AmbiguousDuplicate { units } => Some(json!({ "units": units })),
             InventoryError::LinkConflict { leases, .. } => Some(json!({ "leases": leases })),
+            InventoryError::AmbiguousPath {
+                suggested: Some(suggested),
+                ..
+            } => Some(json!({ "suggested_path": suggested })),
             _ => None,
         }
     }
@@ -391,6 +410,20 @@ fn settings_field(err: &InvalidSettings) -> &'static str {
     }
 }
 
+/// A link in the `serial/by-path` directory next to `by_id`'s `by-id`
+/// directory that resolves to the same node as `by_id`; the first by name.
+fn by_path_suggestion(by_id: &Path) -> Option<PathBuf> {
+    let dir = by_id.parent()?.parent()?.join("by-path");
+    let node = fs::canonicalize(by_id).ok()?;
+    let mut links: Vec<PathBuf> = fs::read_dir(dir)
+        .ok()?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| fs::canonicalize(p).is_ok_and(|c| c == node))
+        .collect();
+    links.sort();
+    links.into_iter().next()
+}
+
 /// The inventory service.
 pub struct Inventory {
     clock: Arc<dyn Clock>,
@@ -409,6 +442,25 @@ impl Inventory {
     #[must_use]
     pub fn with_sysfs(clock: Arc<dyn Clock>, sysfs: PathBuf) -> Self {
         Self { clock, sysfs }
+    }
+
+    /// Refuses a device path under `…/serial/by-id/` whose USB adapter has
+    /// no serial number: every adapter of that model shares the name (§14.4).
+    /// Other settings, other paths and paths that do not exist pass.
+    fn check_ambiguous_path(&self, settings: &UnitSettings) -> Result<(), InventoryError> {
+        let UnitSettings::Device { path } = settings else {
+            return Ok(());
+        };
+        let in_by_id = path
+            .parent()
+            .is_some_and(|dir| dir.ends_with("serial/by-id"));
+        if in_by_id && dedup::is_usb_without_serial(path, &self.sysfs) {
+            return Err(InventoryError::AmbiguousPath {
+                path: path.clone(),
+                suggested: by_path_suggestion(path),
+            });
+        }
+        Ok(())
     }
 
     /// The units that are the same physical thing as `unit_row`: the
@@ -887,7 +939,8 @@ impl Inventory {
     /// # Errors
     /// [`InventoryError::NotFound`], [`InventoryError::AlreadyExists`] for a
     /// repeated unit id, [`InventoryError::InvalidSettings`] naming the field,
-    /// [`InventoryError::InvalidText`] for a bad description.
+    /// [`InventoryError::InvalidText`] for a bad description,
+    /// [`InventoryError::AmbiguousPath`] for a serial-less by-id device path.
     pub fn add_unit(
         &self,
         tx: &Tx,
@@ -906,6 +959,7 @@ impl Inventory {
         if sql::find_unit(tx, row, &new.id)?.is_some() {
             return Err(InventoryError::AlreadyExists);
         }
+        self.check_ambiguous_path(&new.settings)?;
         let identity = Identity::from_settings(&new.settings, &self.sysfs);
         let hits = self.find_hits(tx, current.ty, &current.scope, &identity, None)?;
         Self::guard_hits(tx, None, &hits)?;
@@ -937,6 +991,8 @@ impl Inventory {
     /// [`InventoryError::NotFound`] for an unknown resource or unit;
     /// [`InventoryError::InvalidSettings`] naming the field;
     /// [`InventoryError::InvalidText`] for a bad description;
+    /// [`InventoryError::AmbiguousPath`] when the new device path is a
+    /// serial-less by-id one;
     /// [`InventoryError::Busy`] when the unit's identity group has a live
     /// lease and the new settings would split it (nothing is written).
     pub fn update_unit(
@@ -966,6 +1022,7 @@ impl Inventory {
         let description = patch.description.unwrap_or(existing.description);
         // Check before writing anything, so a rejected change leaves no trace.
         let recomputed = if changed {
+            self.check_ambiguous_path(&settings)?;
             let identity = Identity::from_settings(&settings, &self.sysfs);
             let hits = self.find_hits(
                 tx,
