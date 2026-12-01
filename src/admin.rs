@@ -1187,7 +1187,7 @@ impl<'a> Admin<'a> {
                 },
             )?;
             for u in &r.units {
-                let added = self.inventory.add_unit(
+                let added = self.inventory.restore_unit(
                     tx,
                     &actor,
                     &r.id,

@@ -2165,12 +2165,27 @@ fn usb_sysfs(dir: &Path, serial: Option<&str>) -> PathBuf {
     std::fs::create_dir_all(&tty).unwrap();
     std::fs::write(usb.join("idVendor"), "1a86\n").unwrap();
     std::fs::write(usb.join("idProduct"), "7523\n").unwrap();
+    std::fs::write(usb.join("1-1:1.0/bInterfaceNumber"), "00\n").unwrap();
     if let Some(s) = serial {
         std::fs::write(usb.join("serial"), format!("{s}\n")).unwrap();
     }
     std::fs::create_dir_all(sysfs.join("dev/char")).unwrap();
     std::os::unix::fs::symlink(&tty, sysfs.join("dev/char/1:3")).unwrap();
     sysfs
+}
+
+struct NoProbe;
+
+impl leclerk::scheduler::HealthProbe for NoProbe {
+    fn check(
+        &self,
+        _spec: &HealthSpec,
+        _resource: &ResourceId,
+        _unit: &UnitId,
+        _settings: &UnitSettings,
+    ) -> leclerk::health::HealthResult {
+        leclerk::health::HealthResult::Healthy
+    }
 }
 
 /// Links `<dir>/dev/serial/<kind>/<name>` to `/dev/null` (char device 1:3).
@@ -2329,6 +2344,68 @@ mod unit_add_and_update_device_path {
             e.add("u1", &plain).unwrap();
             let by_id = serial_link(e.dir.path(), "by-id", "x");
             e.update("u1", &by_id).unwrap();
+        }
+    }
+
+    mod on_an_interface_below_a_device_with_a_serial {
+        use super::*;
+
+        // The interface directory has bInterfaceNumber but no serial; the
+        // walk must go on to the device's own serial.
+        #[test]
+        fn add_is_accepted_though_the_interface_has_no_serial_file() {
+            let mut e = env(Some("A1B2"));
+            let iface = e.dir.path().join("sys/devices/usb1/1-1/1-1:1.0");
+            assert!(iface.join("bInterfaceNumber").exists());
+            assert!(!iface.join("serial").exists());
+            let by_id = serial_link(e.dir.path(), "by-id", "x");
+            e.add("u1", &by_id).unwrap();
+        }
+    }
+
+    mod on_an_import_of_a_unit_with_a_serial_less_by_id_path {
+        use super::*;
+
+        fn export_doc(path: &Path) -> leclerk::admin::ExportDoc {
+            serde_json::from_value(serde_json::json!({
+                "version": 1,
+                "resources": [{
+                    "id": "olizig-poe", "type": "device", "scope": "user",
+                    "units": [{
+                        "id": "olizig-a",
+                        "settings": {"type": "device", "path": path},
+                    }],
+                }],
+                "links": [],
+            }))
+            .unwrap()
+        }
+
+        #[test]
+        fn restores_the_unit_as_it_was() {
+            let mut e = env(None);
+            let by_id = serial_link(e.dir.path(), "by-id", "x");
+            let clock = Arc::new(ManualClock::new(1));
+            let sched = leclerk::scheduler::Scheduler::new(
+                clock,
+                leclerk::config::Config::default(),
+                Arc::new(NoProbe),
+            );
+            let admin = leclerk::admin::Admin::new(&e.inv, &sched, 1);
+            let doc = export_doc(&by_id);
+            let who = caller(None);
+            e.store
+                .tx(|tx| admin.import(tx, &who, &doc, false))
+                .unwrap();
+            let inv = &e.inv;
+            let got = e
+                .store
+                .tx(|tx| inv.get_resource(tx, &who, &rid("olizig-poe")))
+                .unwrap();
+            assert_eq!(
+                got.units[0].settings,
+                device_settings(by_id.to_str().unwrap())
+            );
         }
     }
 

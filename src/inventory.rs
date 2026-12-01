@@ -948,6 +948,33 @@ impl Inventory {
         resource: &ResourceId,
         new: &NewUnit,
     ) -> Result<Created<Unit>, InventoryError> {
+        self.insert_unit(tx, who, resource, new, true)
+    }
+
+    /// As [`Inventory::add_unit`], for restoring a unit that already
+    /// existed (`admin import`): the §14.4 by-id check does not apply, as
+    /// existing units are not changed.
+    ///
+    /// # Errors
+    /// As [`Inventory::add_unit`], except [`InventoryError::AmbiguousPath`].
+    pub fn restore_unit(
+        &self,
+        tx: &Tx,
+        who: &Caller,
+        resource: &ResourceId,
+        new: &NewUnit,
+    ) -> Result<Created<Unit>, InventoryError> {
+        self.insert_unit(tx, who, resource, new, false)
+    }
+
+    fn insert_unit(
+        &self,
+        tx: &Tx,
+        who: &Caller,
+        resource: &ResourceId,
+        new: &NewUnit,
+        check_path: bool,
+    ) -> Result<Created<Unit>, InventoryError> {
         let row = Self::visible_row(tx, who, resource)?;
         let current = sql::load_resource(tx, row)?;
         new.settings
@@ -959,7 +986,9 @@ impl Inventory {
         if sql::find_unit(tx, row, &new.id)?.is_some() {
             return Err(InventoryError::AlreadyExists);
         }
-        self.check_ambiguous_path(&new.settings)?;
+        if check_path {
+            self.check_ambiguous_path(&new.settings)?;
+        }
         let identity = Identity::from_settings(&new.settings, &self.sysfs);
         let hits = self.find_hits(tx, current.ty, &current.scope, &identity, None)?;
         Self::guard_hits(tx, None, &hits)?;
