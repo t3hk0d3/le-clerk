@@ -11,7 +11,7 @@ use clap::{Args, Subcommand, ValueEnum};
 use leclerk::admin::ScopeSpec;
 use leclerk::client::ApiError;
 use leclerk::model::{
-    BuiltinCheck, Check, HealthSpec, ResourceId, ResourceType, Scope, ServiceMode, UnitId,
+    BuiltinCheck, Caller, Check, HealthSpec, ResourceId, ResourceType, Scope, ServiceMode, UnitId,
 };
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
@@ -706,12 +706,27 @@ impl UnitFields {
     }
 }
 
+/// An agent session cannot name a scope; for a unit, say what to do
+/// instead of sending it to the user. A person may name one, to tell
+/// apart resources with the same id.
+fn unit_takes_resource_scope(caller: &Caller, scope: &ScopeFlag) -> Result<(), UsageError> {
+    if scope.scope.is_some() && caller::is_agent(caller) {
+        return Err(UsageError(
+            "A unit takes its resource's scope, so drop --scope: name the unit as \
+             `<resource>/<unit>` and the clerk finds the resource in your project or user scope."
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 async fn add_unit(ctx: &Ctx, args: UnitArgs) -> anyhow::Result<()> {
     let doc: UnitDoc = input::load(&InputSpec::parse(args.file.as_deref()))?.unwrap_or_default();
     let (resource, unit) = unit_ref(&args.resource, args.unit.as_deref())?;
     let fields = UnitFields::merge(&args, doc)?;
     let settings = fields.new_settings()?;
     let caller = ctx.caller(CallerKind::Interactive)?;
+    unit_takes_resource_scope(&caller, &args.scope)?;
     let mut a = json!({"resource": resource, "id": unit, "settings": settings});
     args.scope.put(&mut a);
     if let Some(description) = &fields.description {
@@ -735,6 +750,7 @@ async fn update_unit(ctx: &Ctx, args: UnitArgs) -> anyhow::Result<()> {
     let fields = UnitFields::merge(&args, doc)?;
     let kind = fields.kind()?;
     let caller = ctx.caller(CallerKind::Interactive)?;
+    unit_takes_resource_scope(&caller, &args.scope)?;
     let client = ctx.client().await?;
     let mut a = json!({"resource": resource, "unit": unit});
     args.scope.put(&mut a);
@@ -786,6 +802,7 @@ async fn update_unit(ctx: &Ctx, args: UnitArgs) -> anyhow::Result<()> {
 async fn remove_unit(ctx: &Ctx, r: UnitRef, method: &'static str) -> anyhow::Result<()> {
     let (resource, unit) = unit_ref(&r.resource, r.unit.as_deref())?;
     let caller = ctx.caller(CallerKind::Interactive)?;
+    unit_takes_resource_scope(&caller, &r.scope)?;
     let mut a = json!({"resource": resource, "unit": unit});
     r.scope.put(&mut a);
     let client = ctx.client().await?;

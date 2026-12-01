@@ -102,8 +102,25 @@ enum Command {
         #[arg(long, default_value_t = views::HISTORY_LIMIT_DEFAULT, value_name = "N")]
         limit: u32,
     },
-    /// List resources, optionally only those carrying every given tag.
-    Resources(views::TagFilter),
+    /// List resources, optionally only those carrying every given tag; with
+    /// a resource id (or `<resource>/<unit>`), show it as `resource show`.
+    Resources {
+        /// The resource id, or `<resource>/<unit>`: show it instead of
+        /// listing.
+        id: Option<String>,
+        #[command(flatten)]
+        filter: views::TagFilter,
+        #[command(flatten)]
+        scope: admin::ScopeFlag,
+    },
+    /// One resource with its units and usage; with `<resource>/<unit>`, only
+    /// that unit (same as `resource show`).
+    Show {
+        /// The resource id, or `<resource>/<unit>`.
+        id: String,
+        #[command(flatten)]
+        scope: admin::ScopeFlag,
+    },
     /// Live leases (or with --mine, this agent session's leases).
     Leases {
         /// Only this agent session's leases, each with its brief.
@@ -250,7 +267,8 @@ impl Command {
             Self::Unit { action } => action.name(),
             Self::Status { .. } => "status",
             Self::History { .. } => "history",
-            Self::Resources(_) => "resources",
+            Self::Resources { .. } => "resources",
+            Self::Show { .. } => "show",
             Self::Leases { .. } => "leases",
             Self::Queue { .. } => "queue",
             Self::Log(_) => "log",
@@ -510,7 +528,23 @@ async fn dispatch(ctx: &Ctx, command: Command) -> anyhow::Result<()> {
         Command::Unit { action } => inventory::unit(ctx, action).await,
         Command::Status { target } => views::status(ctx, target.as_deref()).await,
         Command::History { target, limit } => views::history(ctx, &target, limit).await,
-        Command::Resources(filter) => views::resources(ctx, filter.tags).await,
+        Command::Resources { id, filter, scope } => match id {
+            Some(id) if filter.tags.is_empty() => views::show(ctx, &id, &scope).await,
+            Some(_) => Err(UsageError(
+                "`clerk resources <resource>` shows one resource and takes no --tag: run \
+                 `clerk resources --tag <tag>` to list, or `clerk resources <resource>` to show."
+                    .to_owned(),
+            )
+            .into()),
+            None if scope.scope.is_some() => Err(UsageError(
+                "--scope picks which resource `clerk resources <resource>` shows; the list takes \
+                 only --tag."
+                    .to_owned(),
+            )
+            .into()),
+            None => views::resources(ctx, filter.tags).await,
+        },
+        Command::Show { id, scope } => views::show(ctx, &id, &scope).await,
         Command::Leases { mine } => views::leases(ctx, mine).await,
         Command::Queue { resource } => views::queue(ctx, &resource).await,
         Command::Log(args) => views::log(ctx, args).await,

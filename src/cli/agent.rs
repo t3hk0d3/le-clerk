@@ -9,7 +9,7 @@ use clap::ValueEnum;
 use leclerk::model::{HealthSpec, ResourceType, allowed_builtins, placeholder_keys};
 use serde_json::{Value, json};
 
-use super::lease::lease_caller;
+use super::lease::{lease_caller, without_contended};
 use super::output::View;
 use super::{Ctx, UsageError};
 
@@ -188,9 +188,11 @@ async fn on_lease(
     let mut view = client.call(method, &caller, args).await?;
     if view.is_null() {
         // Some commands answer nothing: show the lease as it is now.
-        view = client
-            .call("get_lease", &caller, json!({ "lease_id": lease }))
-            .await?;
+        view = without_contended(
+            client
+                .call("get_lease", &caller, json!({ "lease_id": lease }))
+                .await?,
+        );
     }
     ctx.out.emit(&View::new(view, text))
 }

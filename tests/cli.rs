@@ -2099,6 +2099,215 @@ mod cli {
         }
     }
 
+    mod resources_with_a_resource_id {
+        use super::*;
+
+        #[test]
+        fn shows_that_resource_as_resource_show_does() {
+            let env = Env::new();
+            seed(&env, "board", "k1");
+            let shown = env.ok(&["resource", "show", "board"]);
+            assert_eq!(env.ok(&["resources", "board"]), shown);
+        }
+
+        #[test]
+        fn with_a_unit_shows_only_that_unit() {
+            let env = Env::new();
+            seed(&env, "board", "k1");
+            let shown = env.ok(&["resource", "show", "board/u1"]);
+            assert_eq!(env.ok(&["resources", "board/u1"]), shown);
+        }
+
+        #[test]
+        fn an_unknown_resource_is_not_found() {
+            let env = Env::new();
+            let error = error_of(env.cmd().args(["resources", "nope"]), 3);
+            assert_eq!(error["code"], "not_found");
+        }
+
+        mod with_tag_and_no_id {
+            use super::*;
+
+            #[test]
+            fn lists_as_before() {
+                let env = Env::new();
+                seed(&env, "board", "k1");
+                let body = env.ok(&["resources", "--tag", "esp32"]);
+                assert_eq!(strings(&body, "id"), ["board"]);
+            }
+        }
+
+        mod with_an_id_and_a_tag {
+            use super::*;
+
+            #[test]
+            fn is_a_usage_error() {
+                let env = Env::new();
+                seed(&env, "board", "k1");
+                let error = error_of(env.cmd().args(["resources", "board", "--tag", "esp32"]), 2);
+                assert_eq!(error["code"], "usage_error");
+            }
+        }
+    }
+
+    mod show {
+        use super::*;
+
+        #[test]
+        fn a_resource_is_resource_show() {
+            let env = Env::new();
+            seed(&env, "board", "k1");
+            let shown = env.ok(&["resource", "show", "board"]);
+            assert_eq!(env.ok(&["show", "board"]), shown);
+        }
+
+        #[test]
+        fn a_unit_is_resource_show_of_that_unit() {
+            let env = Env::new();
+            seed(&env, "board", "k1");
+            let shown = env.ok(&["resource", "show", "board/u1"]);
+            assert_eq!(env.ok(&["show", "board/u1"]), shown);
+        }
+
+        #[test]
+        fn an_unknown_unit_fails_as_resource_show_does() {
+            let env = Env::new();
+            seed(&env, "board", "k1");
+            let theirs = error_of(env.cmd().args(["resource", "show", "board/zz"]), 3);
+            let ours = error_of(env.cmd().args(["show", "board/zz"]), 3);
+            assert_eq!(ours, theirs);
+        }
+
+        #[test]
+        fn takes_the_scope_flag() {
+            let env = Env::new();
+            let scope = alpha_probe(&env);
+            let body = env.ok(&["show", "probe", "--scope", &scope]);
+            assert_eq!(body["units"][0]["id"], "u", "{body}");
+        }
+    }
+
+    mod unit_commands_with_scope_in_an_agent_session {
+        use super::*;
+
+        fn refused(args: &[&str]) {
+            let env = Env::new();
+            let dir = env.dir("alpha");
+            seed(&env, "board", "k1");
+            let error = error_of(env.agent("sess-1", &dir).args(args), 2);
+            assert_eq!(error["code"], "usage_error", "{error}");
+            let message = error["message"].as_str().unwrap();
+            assert!(message.contains("its resource's scope"), "{message}");
+            assert!(message.contains("drop --scope"), "{message}");
+            assert!(!message.contains("ask the user"), "{message}");
+            let next = error["next"].as_str().unwrap_or_default();
+            assert!(!next.contains("ask the user"), "{next}");
+        }
+
+        #[test]
+        fn add_says_a_unit_takes_its_resources_scope() {
+            refused(&[
+                "unit", "add", "board", "u2", "--key", "k2", "--scope", "user",
+            ]);
+        }
+
+        #[test]
+        fn update_says_a_unit_takes_its_resources_scope() {
+            refused(&[
+                "unit",
+                "update",
+                "board",
+                "u1",
+                "--description",
+                "x",
+                "--scope",
+                "user",
+            ]);
+        }
+
+        #[test]
+        fn remove_says_a_unit_takes_its_resources_scope() {
+            refused(&["unit", "remove", "board", "u1", "--scope", "user"]);
+        }
+
+        #[test]
+        fn retire_says_a_unit_takes_its_resources_scope() {
+            refused(&["unit", "retire", "board/u1", "--scope", "user"]);
+        }
+
+        #[test]
+        fn a_person_may_still_name_a_scope() {
+            let env = Env::new();
+            seed(&env, "board", "k1");
+            env.ok(&[
+                "unit", "add", "board", "u2", "--key", "k2", "--scope", "user",
+            ]);
+        }
+    }
+
+    mod lease_answers_other_than_get_lease {
+        use super::*;
+
+        fn held(env: &Env, dir: &Path) -> String {
+            seed(env, "board", "k1");
+            lease_of(&json_of(
+                env.agent("sess-1", dir)
+                    .args(["acquire", "board", "--for", "10m"]),
+            ))
+        }
+
+        fn lease_of(body: &Value) -> String {
+            body["lease_id"].as_str().unwrap().to_owned()
+        }
+
+        #[test]
+        fn release_has_no_contended_field() {
+            let env = Env::new();
+            let dir = env.dir("alpha");
+            let lease = held(&env, &dir);
+            let body = json_of(env.agent("sess-1", &dir).args(["release", &lease]));
+            assert_eq!(body["state"], "ended", "{body}");
+            assert!(body.get("contended").is_none(), "{body}");
+        }
+
+        #[test]
+        fn confirm_has_no_contended_field() {
+            let env = Env::new();
+            let dir = env.dir("alpha");
+            let lease = held(&env, &dir);
+            json_of(
+                env.agent("sess-1", &dir)
+                    .args(["release", &lease, "--cleanup"]),
+            );
+            let body = json_of(env.agent("sess-1", &dir).args(["confirm", &lease, "clean"]));
+            assert!(body.get("contended").is_none(), "{body}");
+        }
+
+        #[test]
+        fn attach_has_no_contended_field() {
+            let env = Env::new();
+            let dir = env.dir("alpha");
+            let lease = held(&env, &dir);
+            let body = json_of(env.agent("sess-1", &dir).args(["attach", &lease]));
+            assert!(body.get("contended").is_none(), "{body}");
+        }
+
+        #[test]
+        fn get_lease_still_has_it() {
+            let env = Env::new();
+            let dir = env.dir("alpha");
+            let lease = held(&env, &dir);
+            let body = env
+                .rpc(
+                    "get_lease",
+                    &agent_caller("sess-1", &dir),
+                    json!({ "lease_id": lease }),
+                )
+                .unwrap();
+            assert_eq!(body["contended"], false, "{body}");
+        }
+    }
+
     mod views {
         use super::*;
 

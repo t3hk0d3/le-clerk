@@ -20,7 +20,7 @@ code's class.
 
 | Exit | Codes | What to do |
 |------|-------|------------|
-| 2 usage | `usage_error`, `invalid_request`, `invalid_argument`, `invalid_id`, `invalid_settings`, `invalid_tag`, `too_many_tags`, `conflicting_tag_edit`, `description_multiline`, `description_too_long`, `note_too_long`, `invalid_pid`, `usage_too_long`, `unknown_placeholder`, `health_empty`, `health_blank_command`, `health_check_not_allowed`, `settings_type_mismatch`, `settings_empty_field`, `settings_zero_port`, `extend_not_later`, `no_such_directory`, `agent_unidentified` | Fix the command as the message says; limits are in [concepts.md](concepts.md#limits). |
+| 2 usage | `usage_error`, `invalid_request`, `invalid_argument`, `invalid_id`, `invalid_settings`, `invalid_tag`, `too_many_tags`, `conflicting_tag_edit`, `description_multiline`, `description_too_long`, `note_too_long`, `invalid_pid`, `usage_too_long`, `unknown_placeholder`, `health_empty`, `health_blank_command`, `health_check_not_allowed`, `settings_type_mismatch`, `settings_empty_field`, `settings_zero_port`, `extend_not_later`, `no_such_directory`, `agent_unidentified`, `ambiguous_path` | Fix the command as the message says; limits are in [concepts.md](concepts.md#limits). |
 | 3 not found | `not_found`, `unknown_method` | Check the id with `clerk resources`, `clerk leases` or `clerk queue`. |
 | 4 refused | `busy`, `already_exists`, `already_held`, `no_units`, `retiring`, `bad_state`, `extend_refused`, `extension_used`, `not_holder`, `not_yours`, `session_not_hosted`, `scope_not_allowed`, `override_required`, `confirmation_required`, `aborted`, `duplicate_in_scope`, `ambiguous_duplicate`, `link_conflict`, `borrower_not_overrun`, `id_clash`, `import_clash`, `not_directly_linked` | The message says why; see below for the common ones. |
 | 5 daemon | `daemon_unavailable`, `daemon_unresponsive`, `daemon_already_running`, `daemon_restarting`, `daemon_stopping`, `protocol_mismatch`, `engine_unavailable`, `store_too_new`, `socket_path_too_long` | See below. |
@@ -40,6 +40,20 @@ the `PATH` of whatever started Claude Code, or the daemon was not running when
 the session started. Restart the session, or run `/clear`. After `/clear` the
 Bash tool must report the new session's id; if it keeps the old one, acquires
 are refused with this code (checklist item 3b in [testing.md](testing.md)).
+
+**`ambiguous_path` (2).** `unit add` or `unit update` was given a
+`/dev/serial/by-id/…` path of a USB adapter that has no serial number. Such
+adapters (CH340 and other cheap bridges) all get the same by-id name, so the
+path would name whichever one is plugged in. Use the
+`/dev/serial/by-path/…` link of the same node: the error names it in
+`details.suggested_path`, and `ls -l /dev/serial/by-path/` lists the links.
+`admin import` does not check this.
+
+**Registering a board without a USB serial.** Register it by
+`/dev/serial/by-path/…`, which names the hub port it sits in, and say in the
+unit's description which port that is. The link changes if the board moves
+to another port; run `clerk unit update <resource> <unit> --path …` then.
+Boards with a serial keep their `/dev/serial/by-id/…` paths.
 
 **`agent_unidentified` (2).** `CLAUDE_PID` is not set, or names no running
 process. Claude Code 2.1.214 or later sets it for Bash commands; update Claude

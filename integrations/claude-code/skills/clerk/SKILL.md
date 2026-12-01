@@ -25,7 +25,8 @@ only place leases are taken, queued, yielded and returned.
    `clerk acquire <resource> --for 30m --purpose "flash and test OTA"`
    (`<resource>/<unit>` for a specific unit). `--for` may be left out (1h
    default), but declare an honest duration and a purpose others can read;
-   `--interruptible` for long work you can pause.
+   `--interruptible` for long work you can pause. A container or bench that
+   outlives your session: `clerk hand` (see "Long unattended runs" below).
 3. **Granted** (exit 0): read the grant's descriptions and `usage` before
    using the unit: how to connect, gotchas, what "clean" means. A unit handed
    over without confirmed cleanup is marked dirty (or abandoned by its previous
@@ -75,9 +76,10 @@ now hold (claimed for you). Act on it.
 
 - **Expiry warning:** `clerk extend <lease> --for 15m` before the end.
   An extension may be refused when someone with higher priority waits.
-- **Past your end:** with nobody waiting, you keep the lease. Once someone
-  queues for the unit you get a cleanup window; if you don't confirm, the
-  unit is handed over as abandoned. Extend if you still need it.
+- **Past your end:** with nobody waiting, you keep the lease. No extension
+  is needed while nobody waits: extend only when the clerk tells you someone
+  does. Once someone queues for the unit you get a cleanup window; if you
+  don't confirm, the unit is handed over as abandoned.
 - **Yield request** (interruptible leases): pause at a safe point, clean up,
   `clerk confirm <lease> yielded`; or `clerk yield <lease> --refuse`.
 - **Overridden:** your lease ends; stop using the unit.

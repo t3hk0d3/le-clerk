@@ -72,7 +72,9 @@ them and `clerk approve <id>` moves the resource to user scope.
 
 Each type knows how to tell when two units are the same thing: for devices
 the canonical path, device number and USB identity (so `/dev/ttyACM0` and its
-`/dev/serial/by-id/…` link match); for services the host and port; for
+`/dev/serial/by-id/…` link match; a USB adapter with no serial has no
+identity of its own, so its by-id path is refused as `ambiguous_path` and it
+is registered by `/dev/serial/by-path/…`); for services the host and port; for
 generic units the key. Adding a duplicate in the same scope is refused and names the unit
 that exists. A duplicate across scopes is added but **linked**: a lease on
 either unit blocks the other, so one physical thing is never held twice.
@@ -128,13 +130,15 @@ missing at its path, with a warning.
    claims it automatically. Unclaimed offers go to the next in line.
 3. **Held.** The lease runs for the declared duration. An **expiry warning**
    arrives before the end (20 % of the duration, at most 5 minutes);
-   `clerk extend` moves the end. At the end, what happens depends on the
+   `clerk extend` moves the end; an agent whose lease nobody waits for
+   needs no extension (see below). At the end, what happens depends on the
    holder and the queue:
    - someone is queued for the unit, or the holder is a person or script:
      the lease expires on time, and a cleanup window opens;
    - an agent's lease with nobody queued goes **overdue** and stays held.
-     When someone later queues for the unit, the holder is told and gets the
-     cleanup window; if it doesn't confirm, the unit is handed over marked
+     The warning before its end says so: it stays the holder's, and it should
+     extend only if the clerk tells it someone waits. When someone later
+     queues for the unit, the holder is told and gets the cleanup window; if it doesn't confirm, the unit is handed over marked
      **abandoned**, and the new owner is told.
 4. **Hand-back.** `clerk release` gives the unit back with its cleanup
    confirmed. `release --cleanup` opens a **cleanup window** (2 minutes)
@@ -201,7 +205,9 @@ queue position, an expiry warning, a yield request, a unit back from a
 borrower, a cleanup window ending, a hand-over without confirmed cleanup.
 Each names the lease or request, the deadline and the expected action.
 Idle agents are woken with them (see [Claude Code](claude-code.md));
-`clerk wait` prints them for scripts.
+`clerk wait` prints them for scripts. In a session whose `Stop` hook watcher
+is armed (`watched`), `clerk wait` needs no running: it exits at once and
+says so.
 
 ## The audit log
 

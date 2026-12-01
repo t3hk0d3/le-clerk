@@ -109,6 +109,11 @@ fn skill_file(file: &str) -> String {
 }
 
 /// The YAML frontmatter of a SKILL.md (first line `---`) and its body.
+/// `text` with every run of whitespace as one space, so a phrase may wrap.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn frontmatter(text: &str) -> (Value, String) {
     let rest = text
         .strip_prefix("---\n")
@@ -400,6 +405,42 @@ mod plugin {
                 assert!(text.contains(word), "SKILL.md lacks {word}");
             }
             assert!(skill_file("leasing.md").contains("docker inspect -f"));
+        }
+
+        #[test]
+        fn says_no_extension_is_needed_while_nobody_waits() {
+            let text = one_line(&skill_file("SKILL.md"));
+            assert!(
+                text.contains("No extension is needed while nobody waits"),
+                "SKILL.md"
+            );
+            assert!(
+                !text.contains("Extend if you still need it"),
+                "SKILL.md still tells every holder to extend"
+            );
+        }
+
+        #[test]
+        fn sends_container_benches_to_hand_in_the_long_runs_section() {
+            let text = one_line(&skill_file("SKILL.md"));
+            assert!(
+                text.contains("A container or bench that outlives your session: `clerk hand`"),
+                "SKILL.md"
+            );
+            assert!(text.contains("Long unattended runs"), "SKILL.md");
+        }
+
+        #[test]
+        fn registering_md_sends_serial_less_adapters_to_by_path() {
+            let text = skill_file("registering.md");
+            for word in [
+                "CH340",
+                "/dev/serial/by-path/",
+                "ambiguous_path",
+                "no serial",
+            ] {
+                assert!(text.contains(word), "registering.md lacks {word}");
+            }
         }
 
         #[test]

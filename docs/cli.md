@@ -15,6 +15,8 @@ clerk resource update <id> [--scope …] [--description …] [--tag …]… | [-
 clerk resource show <id> [--scope …]
 clerk resource delete <id> [--scope …]
 clerk resources [--tag …]…                    # list, all tags must match (also `resource list`)
+clerk resources <resource>[/<unit>] [--scope …]   # same as `resource show`; not with --tag
+clerk show <resource>[/<unit>] [--scope …]    # alias of `resource show`
 
 clerk unit add <resource> <unit> [--scope …] [--description …] [-f <path>] \
   --path … | --host … --port … [--listen] [--scheme …] [--service-id …] | --key …
@@ -47,9 +49,14 @@ the `admin` commands that take one, accepts `user`, `project` (the project of
 the working directory) or `project:<path>`. Without it, `update`, `show`,
 `delete` and the unit commands look in your project, then in user scope; to
 reach a user resource that a project resource hides, say `--scope user`.
-An agent may not name a scope on `resource show|update|delete` or
-`unit add|update|remove|retire` (refused as `scope_not_allowed`, exit 4); it
-works on what its project sees.
+An agent may not name a scope on `resource show|update|delete` (refused as
+`scope_not_allowed`, exit 4); it works on what its project sees. On
+`unit add|update|remove|retire` the same `--scope` is a usage error (exit 2):
+a unit takes its resource's scope, so the agent drops `--scope`.
+
+`clerk resources <resource>` and `clerk show <resource>` print what `resource
+show` prints, with the same errors and the same `--scope`. `clerk resources`
+takes either an id or `--tag`, not both (usage error).
 
 Limits: ids match `^[a-z0-9][a-z0-9._-]{0,62}$`; a description is one line of
 at most 200 characters (what the unit *is*; state goes in a note); a resource has at most 16 tags, each 1 to 32 lowercase
@@ -153,12 +160,20 @@ s), and the grant says "1h (default)". Declare an honest duration anyway.
 ```sh
 clerk status [<resource>[/<unit>]]   # every unit, or one resource or unit: holder, queue, health, dirty flag, note
 clerk history <resource>[/<unit>] [--limit n]   # who used it before and what they left
-clerk leases [--mine]         # live leases (--mine: this agent session's)
+clerk leases [--mine]         # live leases (--mine: this agent session's, and `watched`)
 clerk queue <resource>
 clerk log [--since <when>] [--actor <holder>] [--action …] [--limit n] [--wide]
 clerk promotions
 clerk approve <promotion> [--as <id>]
 ```
+
+`leases --mine` reports `watched`: true once the session's `Stop` hook watcher
+has armed, so the clerk wakes the agent. In a watched session `clerk wait`
+exits 0 at once and says no wait is needed. A session that `/clear`s is not
+watched until its new watcher arms.
+
+Only `get_lease` (what `clerk wait` and the hooks read) carries `contended`;
+`release`, `confirm`, `attach` and the other lease answers do not.
 
 `history` shows each unit's live and past leases, newest first (10 per unit,
 `--limit` 1 to 100): start, end, how it ended, the dirty flag and the note.
@@ -261,7 +276,7 @@ clerk hook <event>            # the Claude Code hooks call this; see claude-code
 |------|---------|
 | 0 | done |
 | 1 | internal failure |
-| 2 | usage error (bad flag, bad value) |
+| 2 | usage error (bad flag, bad value; `ambiguous_path`: a `/dev/serial/by-id/` path of a USB adapter with no serial, which every identical adapter shares: use the `/dev/serial/by-path/…` link the error names) |
 | 3 | not found |
 | 4 | refused or conflict (`busy`, `not_yours`, `session_not_hosted`, `override_required`, …) |
 | 5 | daemon unavailable, unresponsive, speaking another protocol, already running, or its store newer than this build (`store_too_new`) |

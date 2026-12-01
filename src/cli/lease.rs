@@ -382,7 +382,9 @@ pub async fn attach(ctx: &Ctx, lease: String) -> anyhow::Result<()> {
         } else {
             view
         };
-        return ctx.out.emit(&View::new(view, granted_text));
+        return ctx
+            .out
+            .emit(&View::new(without_contended(view), granted_text));
     }
     let _raw = RawMode::enable()?;
     let screen = Screen::new(ctx.out.mode());
@@ -675,7 +677,9 @@ pub async fn claim(client: &Client, caller: &Caller, lease: &str) -> Result<Valu
     match client.call_riding("claim", caller, args.clone()).await {
         Ok(view) => Ok(view),
         Err(e) => match client.call_riding("get_lease", caller, args).await {
-            Ok(view) if matches!(view["state"].as_str(), Some("held" | "paused")) => Ok(view),
+            Ok(view) if matches!(view["state"].as_str(), Some("held" | "paused")) => {
+                Ok(without_contended(view))
+            }
             _ => Err(e),
         },
     }
@@ -757,7 +761,18 @@ pub async fn finish(
             },
         )
         .await?;
-    client.call("get_lease", caller, args).await
+    client
+        .call("get_lease", caller, args)
+        .await
+        .map(without_contended)
+}
+
+/// `view` without `contended`: only `get_lease`'s own answer carries it.
+pub fn without_contended(mut view: Value) -> Value {
+    if let Value::Object(fields) = &mut view {
+        fields.remove("contended");
+    }
+    view
 }
 
 /// The error for a notice that dropped the caller's request (exit 4).

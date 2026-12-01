@@ -13,6 +13,11 @@ configs, asking the user) is your job: the clerk has no scan command.
    placeholders):
    - `device`: reached by a filesystem path (serial boards, USB adapters).
      Prefer stable paths such as `/dev/serial/by-id/...` over `/dev/ttyACM0`.
+     A USB adapter with no serial (a CH340 and other cheap bridges) gets a
+     by-id name shared with every identical adapter, so two of them collide on
+     one link. Register those by `/dev/serial/by-path/...`, which names the
+     hub port. `clerk unit add` refuses such a by-id path with
+     `ambiguous_path` and names the by-path link of the same node.
    - `service`: a host and port; `--listen` for a port the holder will bind,
      otherwise it connects to a running server.
    - `generic`: anything else, named by an identity key (tokens, accounts,

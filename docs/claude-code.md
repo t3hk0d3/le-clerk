@@ -116,7 +116,7 @@ hook is the exception: it runs on in the background, for up to 24.8 days.
 | Event | What it does |
 |-------|--------------|
 | `SessionStart` | Reports the Claude Code process now running the session (which leaves the process's previous session, e.g. on `/clear`). For `clear`, `compact` and `resume`, adds a brief to the context: what the session holds or waits for, and what the previous conversation released. |
-| `Stop` | `clerk hook watch`, with `asyncRewake`: while the session holds or waits for anything, it watches in the background, claims offers, and wakes the idle session when a notice needs it. An expiry warning wakes it only if someone is waiting for the unit. One watcher runs per session. |
+| `Stop` | `clerk hook watch`, with `asyncRewake`: while the session holds or waits for anything, it watches in the background, claims offers, and wakes the idle session when a notice needs it. An expiry warning wakes it only if someone is waiting for the unit. One watcher runs per session; once it has armed the session is `watched` (`clerk leases --mine` says so), and `clerk wait` there exits at once. A `/clear` starts a new session, unwatched until its own watcher arms. |
 | `PreToolUse` | Before a tool call, adds notices no hook has shown yet (offers, expiry warnings, yield requests, cleanup windows) to the agent's context, leaving out those out of date or needing no action. Skipped inside subagents. |
 | `SessionEnd` | Releases the session's leases and queued requests at once (`/clear`, quitting, `/resume` of another conversation), when this process runs the session. |
 
@@ -135,7 +135,10 @@ hook is the exception: it runs on in the background, for up to 24.8 days.
   hear from the clerk. It costs nothing while idle, and ends when the
   session's process exits or moves to another session. Each wake re-reads
   the conversation, so it wakes only for what needs the agent. (`clerk wait`
-  remains for scripts and tools without the plugin.)
+  remains for scripts and tools without the plugin; in a watched session it
+  exits at once and says no wait is needed.) An uncontended expiry warning
+  says the lease stays the agent's past its end and to extend only if told
+  someone waits; the skill says the same.
 - **Daemon restarts are ridden out.** `clerk daemon restart` tells the
   clients waiting on the daemon that it is restarting; they reconnect to the
   new daemon (starting one themselves if it is not back within a few
