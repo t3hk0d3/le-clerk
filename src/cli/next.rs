@@ -506,13 +506,14 @@ fn lease_actions(v: &Value) -> Vec<String> {
         let id = s(l, "lease_id");
         if l["overdue"] == true {
             format!(
-                "Lease {id} is past its end and stays yours until someone asks for the unit: \
-                 `clerk extend {id} --for <d>` if you still need it, else `clerk release {id}`."
+                "Lease {id} is past its end and stays yours until someone asks for the unit; \
+                 `clerk release {id}` when you are done."
             )
         } else {
             format!(
-                "`clerk extend {id} --for <d>` before {} if you need more time, else `clerk \
-                 release {id}`.",
+                "Lease {id} ends {}: if someone is waiting for the unit and you need more time, \
+                 `clerk extend {id} --for <d>`; otherwise `clerk release {id}` when you are \
+                 done.",
                 time(&l["ends_at"])
             )
         }
@@ -1088,8 +1089,22 @@ mod tests {
         );
         assert!(next.contains("past its end"), "{next}");
         assert!(next.contains("until someone"), "{next}");
-        assert!(next.contains("`clerk extend L1 --for <d>`"), "{next}");
+        assert!(!next.contains("clerk extend"), "{next}");
         assert!(next.contains("`clerk release L1`"), "{next}");
+    }
+
+    #[test]
+    fn leases_next_extends_an_expiring_lease_only_if_someone_is_waiting() {
+        let (_, next) = note(
+            "leases",
+            &mine(&json!([{"lease_id": "L1", "state": "held", "expiring": true,
+                          "ends_at": 1_800_000_000_000_i64}])),
+        );
+        assert!(
+            next.contains("if someone is waiting for the unit"),
+            "{next}"
+        );
+        assert!(next.contains("`clerk extend L1 --for <d>`"), "{next}");
     }
 
     #[test]
