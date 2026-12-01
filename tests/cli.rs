@@ -4561,6 +4561,83 @@ mod cli {
             (dir, lease_of(&body))
         }
 
+        /// Spec §14.1: a grant's `Next:` points at `clerk hand` when the
+        /// lease looks like a bench.
+        mod bench_hint {
+            use super::*;
+
+            fn next_of(env: &Env, args: &[&str]) -> String {
+                let dir = env.dir("alpha");
+                let mut full = vec!["acquire", "board/u1"];
+                full.extend_from_slice(args);
+                let body = json_of(env.agent("sess-1", &dir).args(&full));
+                assert_eq!(body["outcome"], "granted", "{body}");
+                body["next"].as_str().unwrap().to_owned()
+            }
+
+            #[test]
+            fn on_a_lease_of_two_hours_next_has_the_generic_hint_with_the_real_lease_id() {
+                let env = Env::new();
+                seed(&env, "board", "k1");
+                let dir = env.dir("alpha");
+                let body = json_of(
+                    env.agent("sess-1", &dir)
+                        .args(["acquire", "board/u1", "--for", "2h"]),
+                );
+                let lease = lease_of(&body);
+                let next = body["next"].as_str().unwrap();
+                assert!(
+                    next.contains(&format!("`clerk hand {lease} --pid <pid>`")),
+                    "{body}"
+                );
+                assert!(
+                    next.contains("docker inspect -f '{{.State.Pid}}' <name>"),
+                    "{body}"
+                );
+            }
+
+            #[test]
+            fn on_an_interruptible_short_lease_next_has_the_generic_hint() {
+                let env = Env::new();
+                seed(&env, "board", "k1");
+                let next = next_of(&env, &["--for", "10m", "--interruptible"]);
+                assert!(next.contains("clerk hand"), "{next}");
+            }
+
+            #[test]
+            fn on_a_short_plain_lease_next_has_no_hand_hint() {
+                let env = Env::new();
+                seed(&env, "board", "k1");
+                let next = next_of(&env, &["--for", "119m"]);
+                assert!(!next.contains("clerk hand"), "{next}");
+            }
+
+            #[test]
+            fn on_a_process_held_lease_next_has_no_hand_hint() {
+                let env = Env::new();
+                seed(&env, "board", "k1");
+                let path = env.home().join("bench-log");
+                fs::write(&path, b"").unwrap();
+                let bench = Orphan::open(&path);
+                let next = next_of(&env, &["--for", "3h", "--held-by", &bench.0.to_string()]);
+                assert!(!next.contains("clerk hand"), "{next}");
+            }
+
+            #[test]
+            fn for_a_persons_grant_there_is_no_hand_hint() {
+                let env = Env::new();
+                seed(&env, "board", "k1");
+                let out = env
+                    .cmd()
+                    .args(["--json", "acquire", "board/u1", "--for", "3h"])
+                    .output()
+                    .unwrap();
+                let text = String::from_utf8_lossy(&out.stdout);
+                assert!(text.contains("granted"), "{text}");
+                assert!(!text.contains("clerk hand"), "{text}");
+            }
+        }
+
         mod acquire {
             use super::*;
 
@@ -6378,6 +6455,24 @@ mod cli {
                 let summary = body["summary"].to_string();
                 assert!(summary.contains("your own process"), "{summary}");
                 assert!(summary.contains(&format!("pid {pid} (sleep)")), "{summary}");
+            }
+
+            /// Spec §14.1.
+            #[test]
+            fn next_names_clerk_hand_with_that_pid_and_command_not_the_generic_hint() {
+                let env = Env::new();
+                let (body, pid) = acquired(&env);
+                let lease = lease_of(&body);
+                let next = body["next"].as_str().unwrap();
+                assert!(
+                    next.contains(&format!("Your process pid {pid} (sleep) has it open")),
+                    "{body}"
+                );
+                assert!(
+                    next.contains(&format!("`clerk hand {lease} --pid {pid}`")),
+                    "{body}"
+                );
+                assert!(!next.contains("docker inspect"), "{body}");
             }
         }
 

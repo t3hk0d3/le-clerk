@@ -258,6 +258,10 @@ pub struct Grant {
     pub resource_tags: TagSet,
     /// Unix milliseconds.
     pub ends_at: i64,
+    /// The length the lease was asked for, in milliseconds.
+    pub duration_ms: u64,
+    /// Whether the lease can be asked to yield.
+    pub interruptible: bool,
     /// Set when the unit was handed over without confirmed cleanup.
     pub dirty: Option<DirtyInfo>,
     /// The caller's other queued requests for this unit, cancelled by the
@@ -1514,6 +1518,8 @@ impl Scheduler {
             resource_tags: brief.resource_tags,
             // Invariant: a held hand-over always sets ends_at.
             ends_at: handed.ends_at.unwrap_or_default(),
+            duration_ms: u64::try_from(ask.duration_ms).unwrap_or_default(),
+            interruptible: ask.interruptible,
             dirty: handed.dirty,
             cancelled_requests,
             own_openers,

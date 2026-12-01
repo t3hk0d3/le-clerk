@@ -395,6 +395,35 @@ fn granted_summary(v: &Value, lease: &str) -> Vec<String> {
     summary
 }
 
+/// A lease of this length or more looks like a bench (spec §14.1).
+const BENCH_LEASE_MS: u64 = 2 * 60 * 60 * 1000;
+
+/// The hint that a grant may belong to a bench that outlives the session:
+/// the agent's own opener first, else the generic one for a long or
+/// interruptible lease. Never for a process-held lease.
+fn hand_hint(v: &Value, lease: &str) -> Option<String> {
+    if v.get("held_by").is_some_and(Value::is_object) || v["holder"]["kind"] == "cli_process" {
+        return None;
+    }
+    if let Some(opener) = v["own_openers"].as_array().and_then(|o| o.first()) {
+        let pid = &opener["pid"];
+        return Some(format!(
+            "Your process pid {pid} ({}) has it open; if that is a bench that outlives this \
+             session, `clerk hand {lease} --pid {pid}`.",
+            s(opener, "command")
+        ));
+    }
+    let long = v["duration_ms"]
+        .as_u64()
+        .is_some_and(|d| d >= BENCH_LEASE_MS);
+    (long || v["interruptible"] == true).then(|| {
+        format!(
+            "If a bench or container uses it past this session, `clerk hand {lease} --pid \
+             <pid>` (a container's pid: `docker inspect -f '{{{{.State.Pid}}}}' <name>`)."
+        )
+    })
+}
+
 /// The note of a grant: its summary, and a wait only when the lease can be
 /// asked to yield.
 fn granted(v: &Value, lease: &str) -> (Vec<String>, String) {
@@ -407,11 +436,12 @@ fn granted(v: &Value, lease: &str) -> (Vec<String>, String) {
     } else {
         String::new()
     };
+    let hand = hand_hint(v, lease).map_or_else(String::new, |h| format!(" {h}"));
     (
         summary,
         format!(
             "Use the unit, then `clerk release {lease}` when you are done (`clerk extend \
-             {lease} --for <d>` for more time).{wait}"
+             {lease} --for <d>` for more time).{wait}{hand}"
         ),
     )
 }
@@ -944,6 +974,67 @@ mod tests {
         let next = v["next"].as_str().unwrap();
         assert!(next.contains("carry on or end your turn"), "{v}");
         assert!(!next.contains("clerk wait"), "{v}");
+    }
+
+    fn grant_next(extra: &Value) -> String {
+        let mut v = json!({"outcome": "granted", "lease_id": "L1", "resource": "r", "unit": "u",
+                           "interruptible": false, "duration_ms": 600_000});
+        for (k, x) in extra.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        annotate("acquire", &mut v);
+        v["next"].as_str().unwrap().to_owned()
+    }
+
+    #[test]
+    fn a_grant_of_two_hours_has_the_generic_hand_hint() {
+        let next = grant_next(&json!({"duration_ms": 7_200_000}));
+        assert!(next.contains("`clerk hand L1 --pid <pid>`"), "{next}");
+        assert!(
+            next.contains("docker inspect -f '{{.State.Pid}}' <name>"),
+            "{next}"
+        );
+    }
+
+    #[test]
+    fn a_grant_just_under_two_hours_has_no_hand_hint() {
+        assert!(!grant_next(&json!({"duration_ms": 7_199_999})).contains("clerk hand"));
+    }
+
+    #[test]
+    fn an_interruptible_grant_has_the_generic_hand_hint() {
+        assert!(
+            grant_next(&json!({"interruptible": true})).contains("`clerk hand L1 --pid <pid>`")
+        );
+    }
+
+    #[test]
+    fn a_grant_with_an_own_opener_names_its_pid_and_command_only() {
+        let next = grant_next(&json!({
+            "duration_ms": 7_200_000,
+            "own_openers": [{"pid": 42, "command": "minicom", "own": true},
+                            {"pid": 43, "command": "cat", "own": true}]}));
+        assert!(
+            next.contains("Your process pid 42 (minicom) has it open"),
+            "{next}"
+        );
+        assert!(next.contains("`clerk hand L1 --pid 42`"), "{next}");
+        assert!(!next.contains("docker inspect"), "{next}");
+        assert_eq!(next.matches("clerk hand").count(), 1, "{next}");
+    }
+
+    #[test]
+    fn a_process_held_grant_has_no_hand_hint() {
+        let next = grant_next(&json!({"duration_ms": 7_200_000, "interruptible": true,
+                                     "held_by": {"pid": 7, "command": "bench"}}));
+        assert!(!next.contains("clerk hand L1"), "{next}");
+    }
+
+    #[test]
+    fn a_claimed_lease_of_a_process_holder_has_no_hand_hint() {
+        let next = grant_next(&json!({"duration_ms": 7_200_000,
+                                     "holder": {"kind": "cli_process", "pid": 7}}));
+        assert!(!next.contains("clerk hand"), "{next}");
     }
 
     #[test]
