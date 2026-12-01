@@ -427,8 +427,7 @@ mod plugin {
                 // A bullet, a paragraph or a fenced example is one item.
                 let mut items = vec![String::new()];
                 for line in text.lines() {
-                    if line.trim().is_empty() || line.starts_with("- ") || line.starts_with("```")
-                    {
+                    if line.trim().is_empty() || line.starts_with("- ") || line.starts_with("```") {
                         items.push(String::new());
                     }
                     let item = items.last_mut().unwrap();

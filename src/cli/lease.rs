@@ -748,7 +748,7 @@ pub async fn finish(
         _ => {}
     }
     if view["state"] != "cleaning" {
-        return Ok(view);
+        return Ok(without_contended(view));
     }
     client
         .call(

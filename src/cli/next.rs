@@ -1097,8 +1097,10 @@ mod tests {
     fn leases_next_extends_an_expiring_lease_only_if_someone_is_waiting() {
         let (_, next) = note(
             "leases",
-            &mine(&json!([{"lease_id": "L1", "state": "held", "expiring": true,
-                          "ends_at": 1_800_000_000_000_i64}])),
+            &mine(
+                &json!([{"lease_id": "L1", "state": "held", "expiring": true,
+                          "ends_at": 1_800_000_000_000_i64}]),
+            ),
         );
         assert!(
             next.contains("if someone is waiting for the unit"),

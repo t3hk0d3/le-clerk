@@ -116,8 +116,8 @@ names it, as a bench started with `&` and reparented still does), or a
 process holding another of the session's leases does not count, and the
 grant says the unit is open by the agent's own process. An opener
 elsewhere, or one whose ancestry and environment cannot be read, still
-blocks, and `blocked_by` names its pid and command. `--skip-checks` also grants a device
-missing at its path, with a warning.
+blocks, and `blocked_by` names its pid and command. `--skip-checks` also
+grants a device missing at its path, with a warning.
 
 ## The lease lifecycle
 
