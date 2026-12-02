@@ -69,9 +69,57 @@ fi
 
 # --- Landing page -------------------------------------------------------------
 
-for f in index.html style.css demo.gif fonts/OFL.txt; do
+for f in index.html style.css demo.gif fonts/OFL.txt og.png; do
 	expect_file "$f"
 done
+
+if [[ -f "$out/og.png" ]] && ! file "$out/og.png" | grep -q '1200 x 630'; then
+	fail "og.png is not 1200x630: $(file -b "$out/og.png")"
+fi
+
+if [[ -f "$out/index.html" ]] && ! python3 - "$out/index.html" <<'PY'
+import html.parser, sys
+
+class Head(html.parser.HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.meta, self.links, self.title, self.in_title = {}, {}, "", False
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag == "meta":
+            key = a.get("property") or a.get("name")
+            if key:
+                self.meta[key] = a.get("content", "")
+        elif tag == "link" and a.get("rel"):
+            self.links[a["rel"]] = a.get("href", "")
+        self.in_title = tag == "title"
+    def handle_endtag(self, tag):
+        self.in_title = False
+    def handle_data(self, data):
+        if self.in_title:
+            self.title += data
+
+h = Head()
+h.feed(open(sys.argv[1], encoding="utf-8").read())
+site = "https://t3hk0d3.github.io/le-clerk/"
+want = {
+    "og:image": site + "og.png",
+    "og:url": site,
+    "twitter:card": "summary_large_image",
+}
+bad = [f"meta {k} is {h.meta.get(k)!r}, expected {v!r}" for k, v in want.items() if h.meta.get(k) != v]
+bad += [f"meta {k} missing or empty" for k in ("og:title", "og:description", "description") if not h.meta.get(k)]
+if h.links.get("canonical") != site:
+    bad.append(f"canonical is {h.links.get('canonical')!r}")
+if h.title != "Le Clerk: shared hardware for coding agents":
+    bad.append(f"title is {h.title!r}")
+for b in bad:
+    print(f"FAIL: index.html head: {b}", file=sys.stderr)
+sys.exit(1 if bad else 0)
+PY
+then
+	failures=$((failures + 1))
+fi
 
 if [[ -f "$out/index.html" ]] && ! python3 - "$out/index.html" <<'PY'
 import html.parser, re, sys
