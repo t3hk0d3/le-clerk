@@ -281,7 +281,7 @@ mod device_not_open {
     fn holder(path: &Path) -> Child {
         Command::new("sh")
             .arg("-c")
-            .arg("exec 3<\"$1\"; echo ready; sleep 30")
+            .arg("exec 3<\"$1\"; echo ready; exec sleep 30")
             .arg("sh")
             .arg(path)
             .stdout(Stdio::piped())
