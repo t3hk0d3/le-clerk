@@ -26,7 +26,7 @@ use crate::store::{Tx, audit, sessions as host_store};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HeldProcess {
     pub pid: u32,
-    /// Its command name (`/proc/<pid>/comm`).
+    /// Its command name.
     pub command: String,
 }
 

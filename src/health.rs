@@ -520,7 +520,7 @@ fn accessible(path: &Path) -> HealthResult {
 /// requester in `ctx` it passes when every opener is its own.
 fn not_open(path: &Path, ctx: &HealthContext) -> Checked {
     let Ok(openers) = openers(path, ctx) else {
-        return Checked::same(unhealthy("cannot scan /proc"));
+        return Checked::same(unhealthy("cannot list processes"));
     };
     if openers.is_empty() {
         return Checked::same(HealthResult::Healthy);
@@ -820,7 +820,7 @@ mod tests {
     }
 
     /// Parent links as `(child, parent)` pairs; any other pid's
-    /// `/proc/<pid>/stat` cannot be read.
+    /// parent cannot be read.
     fn links(pairs: &[(u32, u32)]) -> impl Fn(u32) -> Option<u32> + '_ {
         move |pid| pairs.iter().find(|(c, _)| *c == pid).map(|(_, p)| *p)
     }

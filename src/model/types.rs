@@ -281,7 +281,7 @@ impl HolderRef {
 }
 
 /// The Claude Code process hosting an agent session, identified by pid and
-/// start time (field 22 of `/proc/<pid>/stat`) so a reused pid is never
+/// start time (as `platform::process` reports it) so a reused pid is never
 /// mistaken for it, and by boot, since start times restart with one.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Host {
