@@ -147,11 +147,11 @@ M6. **Two sessions queue.** Lease the unit from one Claude Code session; a
     second session asks for it, queues, and is woken when the first
     releases.
 M7. **A killed session frees the board.** `kill -9` the first session's
-    `claude` process; expect the board back (dirty, `holder_gone`) within a
-    minute.
+    `claude` process; expect the board back (dirty, `holder_gone`) after
+    `reconnect_grace` (about a minute).
 M8. **A dual-port adapter is two units.** Plug in an adapter with two
-    serial ports; expect two `/dev/cu.…` paths that register as two units,
-    not duplicates of each other.
+    serial ports; expect two `/dev/cu.…` paths that `clerk unit add` accepts as
+    two units, not duplicates of each other.
 
 ### Results
 

@@ -72,12 +72,13 @@ them and `clerk approve <id>` moves the resource to user scope.
 
 Each type knows how to tell when two units are the same thing: for devices
 the canonical path, device number and USB identity (so `/dev/ttyACM0` and its
-`/dev/serial/by-id/…` link match; on macOS `/dev/cu.X` and `/dev/tty.X` are
-one port, and the USB identity includes the interface number; a USB adapter with no serial has no
-identity of its own, so its by-id path is refused as `ambiguous_path` and it
-is registered by `/dev/serial/by-path/…`); for services the host and port; for
-generic units the key. Adding a duplicate in the same scope is refused and names the unit
-that exists. A duplicate across scopes is added but **linked**: a lease on
+`/dev/serial/by-id/…` link match). On Linux, a USB adapter with no serial has
+no identity of its own, so its by-id path is refused as `ambiguous_path` and
+it is registered by `/dev/serial/by-path/…`. On macOS, `/dev/cu.X` and
+`/dev/tty.X` are one port, and the USB identity includes the interface
+number. For services the key is the host and port; for generic units, the
+key. Adding a duplicate in the same scope is refused and names the unit that
+exists. A duplicate across scopes is added but **linked**: a lease on
 either unit blocks the other, so one physical thing is never held twice.
 `clerk admin link` and `unlink` fix what the detection got wrong.
 
