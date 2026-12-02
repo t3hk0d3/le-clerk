@@ -447,8 +447,12 @@ impl Inventory {
 
     /// Refuses a device path under `…/serial/by-id/` whose USB adapter has
     /// no serial number: every adapter of that model shares the name (§14.4).
-    /// Other settings, other paths and paths that do not exist pass.
+    /// Other settings, other paths and paths that do not exist pass. Linux
+    /// only: macOS has no `by-id` links, and nothing is refused there.
     fn check_ambiguous_path(&self, settings: &UnitSettings) -> Result<(), InventoryError> {
+        if !cfg!(target_os = "linux") {
+            return Ok(());
+        }
         let UnitSettings::Device { path } = settings else {
             return Ok(());
         };

@@ -2482,6 +2482,44 @@ mod unit_add_and_update_device_path {
     }
 }
 
+#[cfg(target_os = "macos")]
+mod check_ambiguous_path {
+    use super::*;
+
+    mod on_macos {
+        use super::*;
+
+        // No node can be created under /dev in a test; a `/dev/cu.`-shaped
+        // path that does not exist still runs through registration.
+        #[test]
+        fn never_refuses() {
+            let inv = Inventory::with_usb(Arc::new(ManualClock::new(1)), UsbSource::system());
+            let mut store = Store::open_in_memory().unwrap();
+            let who = caller(None);
+            let path = "/dev/cu.usbserial-test";
+            let added = store.tx(|tx| {
+                inv.create_resource(tx, &who, &new_device("d", Scope::User))?;
+                inv.add_unit(tx, &who, &rid("d"), &new_unit("u1", path))?;
+                inv.update_unit(
+                    tx,
+                    &who,
+                    &rid("d"),
+                    &uid("u1"),
+                    UnitPatch {
+                        settings: Some(device_settings("/dev/tty.usbserial-test")),
+                        description: None,
+                    },
+                )
+            });
+            assert!(
+                !matches!(added, Err(InventoryError::AmbiguousPath { .. })),
+                "{added:?}"
+            );
+            added.unwrap();
+        }
+    }
+}
+
 mod update_unit_exclude_self {
     use super::*;
 

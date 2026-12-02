@@ -384,3 +384,21 @@ mod canonical_device_path {
         }
     }
 }
+
+mod usb_source_lookup {
+    use super::*;
+    use leclerk::platform::{NodeKind, UsbLookup, UsbSource};
+
+    mod on_dev_null {
+        use super::*;
+
+        #[test]
+        fn returns_not_usb() {
+            let rdev = fs::metadata("/dev/null").unwrap().rdev();
+            assert_eq!(
+                UsbSource::system().lookup(Path::new("/dev/null"), NodeKind::Char, rdev),
+                UsbLookup::NotUsb
+            );
+        }
+    }
+}

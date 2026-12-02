@@ -1,4 +1,5 @@
-//! macOS: process facts from `sysctl` and `libproc`.
+//! macOS: process facts from `sysctl` and `libproc`; USB identity from
+//! the I/O Registry (`usb`).
 
 use std::ffi::{CString, OsStr, OsString, c_char, c_int, c_void};
 use std::fs;
@@ -9,7 +10,11 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::OnceLock;
 
-use super::{NodeKind, OpenFile, ProcInfo, UsbLookup};
+use super::{OpenFile, ProcInfo};
+
+mod usb;
+
+pub use usb::UsbSource;
 
 /// `struct extern_proc` from `<sys/proc.h>`, as `KERN_PROC` returns it.
 /// Pointers are kept only as placeholders for the layout.
@@ -591,28 +596,6 @@ pub fn canonical_device_path(path: &Path) -> PathBuf {
         _ => path.to_path_buf(),
     };
     fs::canonicalize(&path).unwrap_or(path)
-}
-
-/// Where USB identities of device nodes are read: the system's I/O
-/// Registry.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UsbSource {
-    _system: (),
-}
-
-impl UsbSource {
-    /// The running system's.
-    #[must_use]
-    pub fn system() -> Self {
-        Self { _system: () }
-    }
-
-    /// The USB identity of the device node `node`. No USB lookup on macOS
-    /// yet: every node reads as not USB.
-    #[must_use]
-    pub fn lookup(&self, _node: &Path, _kind: NodeKind, _rdev: u64) -> UsbLookup {
-        UsbLookup::NotUsb
-    }
 }
 
 #[cfg(test)]
