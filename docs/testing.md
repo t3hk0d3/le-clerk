@@ -121,8 +121,10 @@ Run on a Mac (macOS 14 or later) with a real USB serial board. The macOS
 port is tested in CI; none of this has been run by hand yet.
 
 M1. **Build and install.** `cargo build --release`, install `clerk` into
-    `~/.local/bin`, run `clerk --version` and `clerk daemon status`. Expect the
-    daemon to start on demand and report running, with no error.
+    `~/.local/bin`, run `clerk --version`, then `clerk daemon status` (on a fresh
+    install it reports not running and starts nothing), then `clerk status`,
+    which starts the daemon on demand, then `clerk daemon status` again.
+    Expect it to report running, with no error.
 M2. **Register a board as `/dev/cu.X`.** Plug it in, find it with
     `ls /dev/cu.*`, register it with
     `clerk resource create macboards --type device --scope user --health not-open`
@@ -140,9 +142,9 @@ M4. **`/dev/tty.X` is a duplicate.** Run
     `clerk unit add macboards board-b --path /dev/tty.X`. Expect a duplicate
     error naming `board-a`.
 M5. **`screen /dev/tty.X` makes the check unhealthy.** Run
-    `screen /dev/tty.X 115200` in another terminal. Expect `clerk status macboards/board-a` to
-    show the unit unhealthy because `screen` has it open; quit `screen` and
-    expect it healthy again.
+    `screen /dev/tty.X 115200` in another terminal. Expect
+    `clerk status macboards/board-a` to show the unit unhealthy because
+    `screen` has it open; quit `screen` and expect it healthy again.
 M6. **Two sessions queue.** Lease the unit from one Claude Code session; a
     second session asks for it, queues, and is woken when the first
     releases.
