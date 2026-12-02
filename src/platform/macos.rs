@@ -587,7 +587,7 @@ pub fn twin(path: &Path) -> Option<PathBuf> {
 #[must_use]
 pub fn canonical_device_path(path: &Path) -> PathBuf {
     let path = match twin(path) {
-        Some(other) if path.starts_with("/dev/tty.") => other,
+        Some(other) if path.to_str().is_some_and(|p| p.starts_with("/dev/tty.")) => other,
         _ => path.to_path_buf(),
     };
     fs::canonicalize(&path).unwrap_or(path)
