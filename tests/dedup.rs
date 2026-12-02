@@ -9,6 +9,7 @@ use leclerk::dedup::{
     DeviceIdentity, GenericIdentity, HostClass, Identity, Match, NodeKind, Signal, matches,
 };
 use leclerk::model::{ServiceMode, UnitSettings};
+use leclerk::platform::UsbSource;
 use tempfile::TempDir;
 
 fn nosys() -> PathBuf {
@@ -16,7 +17,10 @@ fn nosys() -> PathBuf {
 }
 
 fn dev(path: &Path, sys: &Path) -> Identity {
-    Identity::from_settings(&UnitSettings::Device { path: path.into() }, sys)
+    Identity::from_settings(
+        &UnitSettings::Device { path: path.into() },
+        &UsbSource::sysfs(sys),
+    )
 }
 
 fn svc(host: &str, port: u16, service_id: Option<&str>) -> Identity {
@@ -28,7 +32,7 @@ fn svc(host: &str, port: u16, service_id: Option<&str>) -> Identity {
             port,
             service_id: service_id.map(Into::into),
         },
-        &nosys(),
+        &UsbSource::sysfs(nosys()),
     )
 }
 
@@ -37,7 +41,7 @@ fn generic(key: &str) -> Identity {
         &UnitSettings::Generic {
             identity_key: key.into(),
         },
-        &nosys(),
+        &UsbSource::sysfs(nosys()),
     )
 }
 

@@ -13,6 +13,7 @@ use leclerk::model::{
     BuiltinCheck, Caller, Check, HealthSpec, HolderRef, ProjectKey, Resource, ResourceId,
     ResourceType, Scope, UnitId, UnitSettings,
 };
+use leclerk::platform::UsbSource;
 use leclerk::scope::{ProjectResolver, ScopeError};
 use leclerk::store::{Store, audit};
 use tempfile::TempDir;
@@ -2209,7 +2210,7 @@ mod unit_add_and_update_device_path {
     fn env(serial: Option<&str>) -> Env {
         let dir = TempDir::new().unwrap();
         let sysfs = usb_sysfs(dir.path(), serial);
-        let inv = Inventory::with_sysfs(Arc::new(ManualClock::new(1)), sysfs);
+        let inv = Inventory::with_usb(Arc::new(ManualClock::new(1)), UsbSource::sysfs(sysfs));
         let mut store = Store::open_in_memory().unwrap();
         store
             .tx(|tx| inv.create_resource(tx, &caller(None), &new_device("d", Scope::User)))
@@ -2494,7 +2495,7 @@ mod update_unit_exclude_self {
         std::fs::create_dir(&sysfs).unwrap();
 
         let clock = Arc::new(ManualClock::new(1));
-        let inv = Inventory::with_sysfs(clock, sysfs);
+        let inv = Inventory::with_usb(clock, UsbSource::sysfs(sysfs));
         let mut store = Store::open_in_memory().unwrap();
         let who = caller(None);
         let patch = UnitPatch {

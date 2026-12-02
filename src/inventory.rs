@@ -14,13 +14,14 @@ use serde_json::json;
 use thiserror::Error;
 
 use crate::clock::Clock;
-use crate::dedup::{self, DEFAULT_SYSFS, Identity, Match};
+use crate::dedup::{self, Identity, Match};
 use crate::error::ErrorCode;
 use crate::model::{
     Caller, Description, HealthSpec, IdError, InvalidSettings, LeaseId, ProjectKey, PromotionId,
     Resource, ResourceId, ResourceType, Scope, Tag, TagError, TagSet, TextError, Unit, UnitId,
     UnitSettings, UsageTemplate,
 };
+use crate::platform::UsbSource;
 use crate::store::inventory::{
     self as sql, Candidate, LinkOrigin, NewResourceRow, NewUnitRow, ScopeFilter,
 };
@@ -427,21 +428,21 @@ fn by_path_suggestion(by_id: &Path) -> Option<PathBuf> {
 /// The inventory service.
 pub struct Inventory {
     clock: Arc<dyn Clock>,
-    sysfs: PathBuf,
+    usb: UsbSource,
 }
 
 impl Inventory {
     /// A service stamping its records from `clock`, reading USB data from
-    /// the real `/sys`.
+    /// the system.
     #[must_use]
     pub fn new(clock: Arc<dyn Clock>) -> Self {
-        Self::with_sysfs(clock, PathBuf::from(DEFAULT_SYSFS))
+        Self::with_usb(clock, UsbSource::system())
     }
 
-    /// As [`Inventory::new`], reading USB data below `sysfs` (for tests).
+    /// As [`Inventory::new`], reading USB data from `usb` (for tests).
     #[must_use]
-    pub fn with_sysfs(clock: Arc<dyn Clock>, sysfs: PathBuf) -> Self {
-        Self { clock, sysfs }
+    pub fn with_usb(clock: Arc<dyn Clock>, usb: UsbSource) -> Self {
+        Self { clock, usb }
     }
 
     /// Refuses a device path under `…/serial/by-id/` whose USB adapter has
@@ -454,7 +455,7 @@ impl Inventory {
         let in_by_id = path
             .parent()
             .is_some_and(|dir| dir.ends_with("serial/by-id"));
-        if in_by_id && dedup::is_usb_without_serial(path, &self.sysfs) {
+        if in_by_id && dedup::is_usb_without_serial(path, &self.usb) {
             return Err(InventoryError::AmbiguousPath {
                 path: path.clone(),
                 suggested: by_path_suggestion(path),
@@ -546,7 +547,7 @@ impl Inventory {
     fn identity_now(&self, c: &Candidate) -> Identity {
         match (&c.settings, &c.identity) {
             (UnitSettings::Device { path }, _) if std::fs::metadata(path).is_ok() => {
-                Identity::from_settings(&c.settings, &self.sysfs)
+                Identity::from_settings(&c.settings, &self.usb)
             }
             (UnitSettings::Device { path }, Identity::Device(stored)) => {
                 Identity::Device(dedup::DeviceIdentity {
@@ -989,7 +990,7 @@ impl Inventory {
         if check_path {
             self.check_ambiguous_path(&new.settings)?;
         }
-        let identity = Identity::from_settings(&new.settings, &self.sysfs);
+        let identity = Identity::from_settings(&new.settings, &self.usb);
         let hits = self.find_hits(tx, current.ty, &current.scope, &identity, None)?;
         Self::guard_hits(tx, None, &hits)?;
         let unit_row = sql::insert_unit(
@@ -1052,7 +1053,7 @@ impl Inventory {
         // Check before writing anything, so a rejected change leaves no trace.
         let recomputed = if changed {
             self.check_ambiguous_path(&settings)?;
-            let identity = Identity::from_settings(&settings, &self.sysfs);
+            let identity = Identity::from_settings(&settings, &self.usb);
             let hits = self.find_hits(
                 tx,
                 current.ty,

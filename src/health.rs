@@ -27,6 +27,7 @@ use tokio::runtime::{Handle, Runtime};
 use tokio::task::JoinHandle;
 
 use crate::model::{BuiltinCheck, Check, HealthSpec, Host, ResourceId, UnitId, UnitSettings};
+use crate::platform::{self, OpenFile};
 use crate::scheduler::liveness;
 
 /// Longest stderr excerpt kept from a failing custom command.
@@ -153,7 +154,7 @@ pub struct HealthContext {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Opener {
     pub pid: u32,
-    /// Its command name (`/proc/<pid>/comm`).
+    /// Its command name.
     pub command: String,
     /// It is the requesting agent's host or one of its benches, or
     /// descends from one, or its environment names the requesting
@@ -537,20 +538,20 @@ fn not_open(path: &Path, ctx: &HealthContext) -> Checked {
     Checked { result, shared }
 }
 
-/// The processes holding `path` open, found by scanning `/proc/*/fd/*`, in
-/// pid order. This process is never one. Each is `own` when it is, or
-/// descends from, the requester's host or one of its benches in `ctx`
-/// that is running (same pid, start time and boot). Other users' processes
-/// whose fds cannot be read are not seen; nothing at `path` has no openers.
+/// The processes holding `path` open, in pid order. This process is never
+/// one. Each is `own` when it is, or descends from, the requester's host or
+/// one of its benches in `ctx` that is running (same pid, start time and
+/// boot). Other users' processes whose open files cannot be read are not
+/// seen; nothing at `path` has no openers.
 ///
 /// # Errors
-/// [`io::Error`] when `/proc` cannot be listed.
+/// [`io::Error`] when the processes cannot be listed.
 pub fn openers(path: &Path, ctx: &HealthContext) -> io::Result<Vec<Opener>> {
     let Ok(target) = fs::metadata(path) else {
         // Nothing to hold open.
         return Ok(Vec::new());
     };
-    let is_device = target.file_type().is_char_device() || target.file_type().is_block_device();
+    let targets = Targets::of(&target);
     let roots: Vec<u32> = ctx
         .host
         .iter()
@@ -560,32 +561,18 @@ pub fn openers(path: &Path, ctx: &HealthContext) -> io::Result<Vec<Opener>> {
         .collect();
     let this = std::process::id();
     let mut found = Vec::new();
-    for proc in fs::read_dir("/proc")?.flatten() {
-        let name = proc.file_name();
-        let Some(pid) = name.to_str().and_then(|n| n.parse::<u32>().ok()) else {
-            continue;
-        };
+    for pid in platform::pids()? {
         if pid == this {
             continue;
         }
-        // Other users' fd directories are unreadable: skip silently.
-        let Ok(fds) = fs::read_dir(proc.path().join("fd")) else {
+        // Other users' open files are unreadable: skip silently.
+        let Some(files) = platform::open_files(pid) else {
             continue;
         };
-        let holds = fds.flatten().any(|fd| {
-            fs::metadata(fd.path()).is_ok_and(|meta| {
-                let same_file = meta.dev() == target.dev() && meta.ino() == target.ino();
-                let same_device = is_device
-                    && (meta.file_type().is_char_device() || meta.file_type().is_block_device())
-                    && meta.rdev() == target.rdev();
-                same_file || same_device
-            })
-        });
-        if holds {
-            let comm = fs::read_to_string(proc.path().join("comm")).unwrap_or_default();
+        if files.iter().any(|file| holds(file, &targets)) {
             found.push(Opener {
                 pid,
-                command: comm.trim().to_owned(),
+                command: liveness::command_name(pid).unwrap_or_default(),
                 own: roots.iter().any(|root| descends(pid, *root, parent_of))
                     || ctx
                         .session_id
@@ -599,6 +586,33 @@ pub fn openers(path: &Path, ctx: &HealthContext) -> io::Result<Vec<Opener>> {
     Ok(found)
 }
 
+/// What an open file must be to hold the checked path open.
+struct Targets {
+    /// `(st_dev, st_ino)` of the checked path.
+    file: (u64, u64),
+    /// Its device number, when it is a character or block device.
+    rdev: Option<u64>,
+}
+
+impl Targets {
+    /// The targets of a path whose metadata is `meta`.
+    fn of(meta: &fs::Metadata) -> Self {
+        let ft = meta.file_type();
+        Self {
+            file: (meta.dev(), meta.ino()),
+            rdev: (ft.is_char_device() || ft.is_block_device()).then(|| meta.rdev()),
+        }
+    }
+}
+
+/// Whether `file` holds a target open: the same file, or, for a device, a
+/// device node with the same device number.
+fn holds(file: &OpenFile, targets: &Targets) -> bool {
+    let same_file = (file.dev, file.ino) == targets.file;
+    let same_device = targets.rdev.is_some() && file.rdev == targets.rdev;
+    same_file || same_device
+}
+
 /// The variable naming a Claude Code session in its processes'
 /// environments; a process started by an agent inherits it.
 const SESSION_VAR: &str = "CLAUDE_CODE_SESSION_ID";
@@ -609,11 +623,11 @@ const SESSION_VAR: &str = "CLAUDE_CODE_SESSION_ID";
 /// process, one gone).
 #[must_use]
 pub fn session_of(pid: u32) -> Option<String> {
-    session_in(&fs::read(format!("/proc/{pid}/environ")).ok()?)
+    session_in(&platform::environ(pid)?)
 }
 
 /// The non-empty `CLAUDE_CODE_SESSION_ID` in `environ`, NUL-separated
-/// `KEY=value` entries as `/proc/<pid>/environ` has them.
+/// `KEY=value` entries as [`platform::environ`] gives them.
 fn session_in(environ: &[u8]) -> Option<String> {
     environ
         .split(|b| *b == 0)
@@ -658,17 +672,9 @@ fn descends(pid: u32, host_pid: u32, parent: impl Fn(u32) -> Option<u32>) -> boo
     false
 }
 
-/// The parent pid of process `pid` (field 4 of `/proc/<pid>/stat`).
+/// The parent pid of process `pid`.
 fn parent_of(pid: u32) -> Option<u32> {
-    parent_from_stat(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
-}
-
-/// The parent pid in the text of a `/proc/<pid>/stat` file. The command
-/// name (field 2) is in parentheses and may itself contain spaces and `)`,
-/// so the fields are read after the last `)`.
-fn parent_from_stat(stat: &str) -> Option<u32> {
-    let rest = &stat[stat.rfind(')')? + 1..];
-    rest.split_whitespace().nth(1)?.parse().ok()
+    platform::process(pid).map(|p| p.parent)
 }
 
 fn port_free(host: &str, port: u16) -> HealthResult {
@@ -821,10 +827,46 @@ mod tests {
         assert!(!descends(30, 10, links(&[(30, 20), (20, 30)])));
     }
 
+    /// The targets of a regular file `(dev, ino)`, or of a device numbered
+    /// `rdev` there.
+    fn targets(file: (u64, u64), rdev: Option<u64>) -> Targets {
+        Targets { file, rdev }
+    }
+
+    fn open_file(dev: u64, ino: u64, rdev: Option<u64>) -> OpenFile {
+        OpenFile {
+            dev,
+            ino,
+            rdev,
+            path: None,
+        }
+    }
+
     #[test]
-    fn parent_is_read_after_a_command_with_spaces_and_parens() {
-        assert_eq!(parent_from_stat("42 (a) (b c) 7) S 17 42 42 0"), Some(17));
-        assert_eq!(parent_from_stat("42 (sleep) S"), None);
+    fn the_same_file_is_held() {
+        assert!(holds(&open_file(1, 2, None), &targets((1, 2), None)));
+    }
+
+    #[test]
+    fn a_device_node_with_the_same_rdev_is_held() {
+        assert!(holds(
+            &open_file(5, 9, Some(77)),
+            &targets((1, 2), Some(77))
+        ));
+    }
+
+    #[test]
+    fn an_unrelated_file_is_not_held() {
+        assert!(!holds(&open_file(1, 3, None), &targets((1, 2), None)));
+        assert!(!holds(
+            &open_file(5, 9, Some(78)),
+            &targets((1, 2), Some(77))
+        ));
+    }
+
+    #[test]
+    fn a_device_number_counts_only_for_a_device_target() {
+        assert!(!holds(&open_file(5, 9, None), &targets((1, 2), None)));
     }
 
     #[test]
