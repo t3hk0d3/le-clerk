@@ -309,8 +309,53 @@ mod twin {
     }
 }
 
+#[cfg(target_os = "macos")]
+mod twin_on_macos {
+    use super::*;
+
+    #[test]
+    fn maps_cu_to_tty_and_back() {
+        assert_eq!(
+            platform::twin(Path::new("/dev/cu.usbserial-1420")),
+            Some(PathBuf::from("/dev/tty.usbserial-1420"))
+        );
+        assert_eq!(
+            platform::twin(Path::new("/dev/tty.usbserial-1420")),
+            Some(PathBuf::from("/dev/cu.usbserial-1420"))
+        );
+    }
+
+    #[test]
+    fn gives_none_for_other_paths() {
+        for path in ["/dev/cu.", "/dev/tty.", "/dev/ttyS0", "/tmp/cu.x"] {
+            assert_eq!(platform::twin(Path::new(path)), None, "{path}");
+        }
+    }
+}
+
 mod canonical_device_path {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    mod on_a_tty_node_name {
+        use super::*;
+
+        #[test]
+        fn returns_the_cu_name_even_when_missing() {
+            assert_eq!(
+                platform::canonical_device_path(Path::new("/dev/tty.usbserial-1420")),
+                PathBuf::from("/dev/cu.usbserial-1420")
+            );
+        }
+
+        #[test]
+        fn leaves_a_cu_name_alone() {
+            assert_eq!(
+                platform::canonical_device_path(Path::new("/dev/cu.usbserial-1420")),
+                PathBuf::from("/dev/cu.usbserial-1420")
+            );
+        }
+    }
 
     mod on_a_symlink {
         use super::*;

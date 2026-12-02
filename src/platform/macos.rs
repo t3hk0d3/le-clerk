@@ -564,17 +564,33 @@ pub fn open_files(pid: u32) -> Option<Vec<OpenFile>> {
     )
 }
 
-/// The other name of the same device node. Not yet known on macOS.
+/// The other name of the same device node: `/dev/cu.<rest>` for
+/// `/dev/tty.<rest>` and the reverse, by name alone. `None` for any other
+/// path, or when `<rest>` is empty.
 #[must_use]
-pub fn twin(_path: &Path) -> Option<PathBuf> {
-    None
+pub fn twin(path: &Path) -> Option<PathBuf> {
+    let name = path.to_str()?;
+    let (from, to) = if name.starts_with("/dev/cu.") {
+        ("/dev/cu.", "/dev/tty.")
+    } else if name.starts_with("/dev/tty.") {
+        ("/dev/tty.", "/dev/cu.")
+    } else {
+        return None;
+    };
+    let rest = &name[from.len()..];
+    (!rest.is_empty()).then(|| PathBuf::from(format!("{to}{rest}")))
 }
 
-/// The path duplicate detection compares: `path` with symlinks resolved,
-/// or `path` itself when it does not exist.
+/// The path duplicate detection compares: `/dev/tty.<rest>` becomes
+/// `/dev/cu.<rest>` by name, even when the node does not exist; any other
+/// path has symlinks resolved, or is itself when it does not exist.
 #[must_use]
 pub fn canonical_device_path(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    let path = match twin(path) {
+        Some(other) if path.starts_with("/dev/tty.") => other,
+        _ => path.to_path_buf(),
+    };
+    fs::canonicalize(&path).unwrap_or(path)
 }
 
 /// Where USB identities of device nodes are read: the system's I/O

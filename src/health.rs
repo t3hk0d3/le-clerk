@@ -11,7 +11,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError, mpsc};
@@ -551,7 +551,7 @@ pub fn openers(path: &Path, ctx: &HealthContext) -> io::Result<Vec<Opener>> {
         // Nothing to hold open.
         return Ok(Vec::new());
     };
-    let targets = Targets::of(&target);
+    let targets = Targets::of(path, &target);
     let roots: Vec<u32> = ctx
         .host
         .iter()
@@ -592,25 +592,54 @@ struct Targets {
     file: (u64, u64),
     /// Its device number, when it is a character or block device.
     rdev: Option<u64>,
+    /// The other name of the same device node (macOS `cu`/`tty` pairs).
+    twin: Option<TwinTarget>,
+}
+
+/// A twin's path and, when it exists, what its metadata says.
+struct TwinTarget {
+    path: PathBuf,
+    file: Option<(u64, u64)>,
+    rdev: Option<u64>,
 }
 
 impl Targets {
-    /// The targets of a path whose metadata is `meta`.
-    fn of(meta: &fs::Metadata) -> Self {
-        let ft = meta.file_type();
+    /// The targets of `path`, whose metadata is `meta`, plus its twin's.
+    fn of(path: &Path, meta: &fs::Metadata) -> Self {
+        let twin = platform::twin(path).map(|twin_path| {
+            let twin_meta = fs::metadata(&twin_path).ok();
+            TwinTarget {
+                file: twin_meta.as_ref().map(|m| (m.dev(), m.ino())),
+                rdev: twin_meta.as_ref().and_then(device_number),
+                path: twin_path,
+            }
+        });
         Self {
             file: (meta.dev(), meta.ino()),
-            rdev: (ft.is_char_device() || ft.is_block_device()).then(|| meta.rdev()),
+            rdev: device_number(meta),
+            twin,
         }
     }
 }
 
+/// The device number of a character or block device.
+fn device_number(meta: &fs::Metadata) -> Option<u64> {
+    let ft = meta.file_type();
+    (ft.is_char_device() || ft.is_block_device()).then(|| meta.rdev())
+}
+
 /// Whether `file` holds a target open: the same file, or, for a device, a
-/// device node with the same device number.
+/// device node with the same device number; or the twin's path, file or
+/// device number.
 fn holds(file: &OpenFile, targets: &Targets) -> bool {
     let same_file = (file.dev, file.ino) == targets.file;
     let same_device = targets.rdev.is_some() && file.rdev == targets.rdev;
-    same_file || same_device
+    let same_twin = targets.twin.as_ref().is_some_and(|twin| {
+        file.path.as_deref() == Some(twin.path.as_path())
+            || twin.file == Some((file.dev, file.ino))
+            || (twin.rdev.is_some() && file.rdev == twin.rdev)
+    });
+    same_file || same_device || same_twin
 }
 
 /// The variable naming a Claude Code session in its processes'
@@ -830,7 +859,11 @@ mod tests {
     /// The targets of a regular file `(dev, ino)`, or of a device numbered
     /// `rdev` there.
     fn targets(file: (u64, u64), rdev: Option<u64>) -> Targets {
-        Targets { file, rdev }
+        Targets {
+            file,
+            rdev,
+            twin: None,
+        }
     }
 
     fn open_file(dev: u64, ino: u64, rdev: Option<u64>) -> OpenFile {
@@ -862,6 +895,54 @@ mod tests {
             &open_file(5, 9, Some(78)),
             &targets((1, 2), Some(77))
         ));
+    }
+
+    #[cfg(target_os = "macos")]
+    mod on_a_twin {
+        use super::*;
+
+        fn with_twin(path: &str) -> Targets {
+            Targets {
+                twin: Some(TwinTarget {
+                    path: PathBuf::from(path),
+                    file: None,
+                    rdev: None,
+                }),
+                ..targets((1, 2), Some(77))
+            }
+        }
+
+        #[test]
+        fn a_file_at_the_twin_path_is_held() {
+            let file = OpenFile {
+                path: Some(PathBuf::from("/dev/tty.usbserial-1")),
+                ..open_file(9, 9, Some(5))
+            };
+            assert!(holds(&file, &with_twin("/dev/tty.usbserial-1")));
+        }
+
+        #[test]
+        fn a_file_at_another_path_is_not_held() {
+            let file = OpenFile {
+                path: Some(PathBuf::from("/dev/tty.other")),
+                ..open_file(9, 9, Some(5))
+            };
+            assert!(!holds(&file, &with_twin("/dev/tty.usbserial-1")));
+        }
+
+        #[test]
+        fn the_twin_file_or_device_number_is_held() {
+            let t = Targets {
+                twin: Some(TwinTarget {
+                    path: PathBuf::from("/dev/tty.x"),
+                    file: Some((3, 4)),
+                    rdev: Some(88),
+                }),
+                ..targets((1, 2), Some(77))
+            };
+            assert!(holds(&open_file(3, 4, None), &t));
+            assert!(holds(&open_file(9, 9, Some(88)), &t));
+        }
     }
 
     #[test]

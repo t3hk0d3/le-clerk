@@ -351,6 +351,19 @@ mod generic_identity {
 mod dedup_matches {
     use super::*;
 
+    #[cfg(target_os = "macos")]
+    mod on_a_cu_and_tty_pair {
+        use super::*;
+
+        #[test]
+        fn hits_canonical_path() {
+            let cu = dev(Path::new("/dev/cu.usbserial-NOPE1"), &nosys());
+            let tty = dev(Path::new("/dev/tty.usbserial-NOPE1"), &nosys());
+            assert_eq!(device(&tty).canonical_path, device(&cu).canonical_path);
+            assert_eq!(matches(&cu, &tty), Match::Hit(Signal::CanonicalPath));
+        }
+    }
+
     mod on_canonical_path_equal {
         use super::*;
 
