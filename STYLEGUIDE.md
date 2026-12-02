@@ -88,6 +88,16 @@ The single styleguide for this project. Every task and plan follows it.
   or not) bumps `VOCABULARY_VERSION` (`src/store/mod.rs`): a binary older than
   its data refuses the database with `store_too_new`.
 
+## Platform
+- OS-specific code lives only in `src/platform/`. Callers never use
+  `cfg(target_os)`, except to compile out a Linux-only feature.
+- Both OS files expose the same functions with the same signatures.
+- Every `unsafe` block has a `// SAFETY:` comment.
+- An FFI struct that `libc` does not provide is `#[repr(C)]` and has a `const`
+  assertion on its size.
+- macOS-only dependencies go under the macOS target table
+  (`[target.'cfg(target_os = "macos")'.dependencies]`).
+
 ## Website
 - Site sources live in `site/`: the landing page, its assets, the mdBook
   config and theme, and the build and test scripts. The docs themselves stay
