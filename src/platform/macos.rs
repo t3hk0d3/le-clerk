@@ -16,7 +16,8 @@ use super::{NodeKind, OpenFile, ProcInfo, UsbLookup};
 #[repr(C)]
 #[allow(
     dead_code,
-    reason = "a layout mirror: the kernel writes every field, only some are read"
+    clippy::struct_field_names,
+    reason = "a layout mirror with the C names: the kernel writes every field, only some are read"
 )]
 struct ExternProc {
     /// `p_un.__p_starttime` (the union's other arm is two pointers of the
@@ -69,7 +70,8 @@ struct ExternProc {
 #[repr(C)]
 #[allow(
     dead_code,
-    reason = "a layout mirror: the kernel writes every field, only some are read"
+    clippy::struct_field_names,
+    reason = "a layout mirror with the C names: the kernel writes every field, only some are read"
 )]
 struct Pcred {
     pc_lock: [u8; 72],
@@ -85,7 +87,8 @@ struct Pcred {
 #[repr(C)]
 #[allow(
     dead_code,
-    reason = "a layout mirror: the kernel writes every field, only some are read"
+    clippy::struct_field_names,
+    reason = "a layout mirror with the C names: the kernel writes every field, only some are read"
 )]
 struct Ucred {
     cr_ref: i32,
@@ -99,7 +102,8 @@ struct Ucred {
 #[repr(C)]
 #[allow(
     dead_code,
-    reason = "a layout mirror: the kernel writes every field, only some are read"
+    clippy::struct_field_names,
+    reason = "a layout mirror with the C names: the kernel writes every field, only some are read"
 )]
 struct Vmspace {
     dummy: i32,
@@ -112,7 +116,8 @@ struct Vmspace {
 #[repr(C)]
 #[allow(
     dead_code,
-    reason = "a layout mirror: the kernel writes every field, only some are read"
+    clippy::struct_field_names,
+    reason = "a layout mirror with the C names: the kernel writes every field, only some are read"
 )]
 struct Eproc {
     e_paddr: *mut c_void,
@@ -153,7 +158,8 @@ const _: () = assert!(size_of::<KinfoProc>() == 648);
 #[repr(C)]
 #[allow(
     dead_code,
-    reason = "a layout mirror: the kernel writes every field, only some are read"
+    clippy::struct_field_names,
+    reason = "a layout mirror with the C names: the kernel writes every field, only some are read"
 )]
 struct ProcFileinfo {
     fi_openflags: u32,
@@ -367,9 +373,12 @@ fn parse_procargs(area: &[u8]) -> Option<ProcArgs<'_>> {
         .then(|| body.split(|b| *b == 0))
         .into_iter()
         .flatten();
-    let args: Vec<&[u8]> = strings.by_ref().take(argc).collect();
+    let arguments = strings.by_ref().take(argc).collect();
     let env = strings.take_while(|s| !s.is_empty()).collect();
-    Some(ProcArgs { args, env })
+    Some(ProcArgs {
+        args: arguments,
+        env,
+    })
 }
 
 /// The environment of process `pid`, NUL-separated `KEY=value` entries
@@ -558,10 +567,6 @@ impl UsbSource {
     /// The USB identity of the device node `node`. No USB lookup on macOS
     /// yet: every node reads as not USB.
     #[must_use]
-    #[expect(
-        clippy::unused_self,
-        reason = "same signature as on Linux; the I/O Registry lookup will read it"
-    )]
     pub fn lookup(&self, _node: &Path, _kind: NodeKind, _rdev: u64) -> UsbLookup {
         UsbLookup::NotUsb
     }
@@ -612,7 +617,7 @@ mod tests {
         let a = area(3, "/x", 0, &["x"]);
         let parsed = parse_procargs(&a).unwrap();
         assert_eq!(parsed.args, vec![b"x".as_slice()]);
-        assert!(parsed.env.is_empty());
+        assert_eq!(parsed.env, Vec::<&[u8]>::new());
     }
 
     #[test]
@@ -626,7 +631,13 @@ mod tests {
     fn procargs_of_only_argc_has_nothing() {
         let a = 0i32.to_ne_bytes();
         let parsed = parse_procargs(&a).unwrap();
-        assert!(parsed.args.is_empty() && parsed.env.is_empty());
+        assert_eq!(
+            parsed,
+            ProcArgs {
+                args: Vec::new(),
+                env: Vec::new(),
+            }
+        );
     }
 
     #[test]

@@ -293,10 +293,10 @@ mod open_files {
     }
 }
 
+#[cfg(target_os = "linux")]
 mod twin {
     use super::*;
 
-    #[cfg(target_os = "linux")]
     mod on_any_path_on_linux {
         use super::*;
 
