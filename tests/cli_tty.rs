@@ -275,8 +275,11 @@ mod cli {
                 assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
                 let (_, shown) = tty.finish();
                 let after = &shown[shown.find("AFTER").expect("clerk ended")..];
-                assert!(after.contains(" icanon"), "{after}");
-                assert!(!after.contains("-icanon"), "{after}");
+                // `stty -a` puts one flag per line when the terminal has no
+                // width (as on CI), so match whole words, not a leading space.
+                let flags: Vec<&str> = after.split_whitespace().collect();
+                assert!(flags.contains(&"icanon"), "{after}");
+                assert!(!flags.contains(&"-icanon"), "{after}");
             }
         }
 
