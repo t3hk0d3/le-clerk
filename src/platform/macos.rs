@@ -358,7 +358,8 @@ struct ProcArgs<'a> {
 /// executable path and its NUL padding, `argc` NUL-terminated arguments,
 /// then NUL-terminated `KEY=value` entries up to an empty string or the
 /// end. `None` when the area is too short to hold `argc` or `argc` is
-/// negative; arguments the area cuts short are left out.
+/// negative. An area that ends before `argc` arguments gives the ones it
+/// holds (the last kept as read, even without its NUL) and no environment.
 fn parse_procargs(area: &[u8]) -> Option<ProcArgs<'_>> {
     let (argc, rest) = area.split_first_chunk::<4>()?;
     let argc = usize::try_from(i32::from_ne_bytes(*argc)).ok()?;
@@ -436,6 +437,33 @@ pub fn cwd(pid: u32) -> Option<PathBuf> {
     vnode_path(&info.pvi_cdir)
 }
 
+/// Fills a buffer of `zero`s through `fill`, which writes up to the
+/// buffer's length in items and answers how many it wrote. Starts with
+/// `room` items and doubles while an answer fills the buffer, since a full
+/// buffer may have left items out. `None` when `fill` fails or the buffer
+/// cannot grow further.
+fn fill_growing<T: Clone>(
+    zero: T,
+    mut room: usize,
+    mut fill: impl FnMut(&mut [T]) -> Option<usize>,
+) -> Option<Vec<T>> {
+    loop {
+        let mut buf = vec![zero.clone(); room.max(1)];
+        let n = fill(&mut buf)?;
+        if n < buf.len() {
+            buf.truncate(n);
+            return Some(buf);
+        }
+        room = buf.len().checked_mul(2)?;
+    }
+}
+
+/// `len` items of `T` as the byte count the `libproc` calls take; `None`
+/// when it does not fit in a `c_int`.
+fn c_bytes_for<T>(len: usize) -> Option<c_int> {
+    c_int::try_from(len.checked_mul(size_of::<T>())?).ok()
+}
+
 /// Every pid on the system (`proc_listallpids`).
 ///
 /// # Errors
@@ -445,14 +473,15 @@ pub fn pids() -> io::Result<Vec<u32>> {
     let count = unsafe { libc::proc_listallpids(ptr::null_mut(), 0) };
     let count = usize::try_from(count).map_err(|_| io::Error::last_os_error())?;
     // Room for processes started since the count.
-    let mut buf: Vec<libc::pid_t> = vec![0; count + 64];
-    let bytes = c_int::try_from(buf.len() * size_of::<libc::pid_t>())
-        .map_err(|_| io::Error::other("too many pids"))?;
-    // SAFETY: `buf` has `bytes` writable bytes, the size passed.
-    let n = unsafe { libc::proc_listallpids(buf.as_mut_ptr().cast(), bytes) };
-    let n = usize::try_from(n).map_err(|_| io::Error::last_os_error())?;
-    buf.truncate(n);
-    Ok(buf
+    let pids = fill_growing::<libc::pid_t>(0, count + 64, |buf| {
+        let bytes = c_bytes_for::<libc::pid_t>(buf.len())?;
+        // SAFETY: `buf` has `bytes` writable bytes, the size passed.
+        let n = unsafe { libc::proc_listallpids(buf.as_mut_ptr().cast(), bytes) };
+        // The answer counts pids, not bytes.
+        usize::try_from(n).ok()
+    })
+    .ok_or_else(io::Error::last_os_error)?;
+    Ok(pids
         .into_iter()
         .filter_map(|pid| u32::try_from(pid).ok())
         .collect())
@@ -464,29 +493,27 @@ fn fds(pid: c_int) -> Option<Vec<libc::proc_fdinfo>> {
     // SAFETY: a null buffer only asks for the size needed.
     let needed = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, ptr::null_mut(), 0) };
     let needed = usize::try_from(needed).ok().filter(|n| *n > 0)?;
+    let zero = libc::proc_fdinfo {
+        proc_fd: 0,
+        proc_fdtype: 0,
+    };
     // Room for fds opened since the size was asked.
     let room = needed / size_of::<libc::proc_fdinfo>() + 16;
-    let mut buf = vec![
-        libc::proc_fdinfo {
-            proc_fd: 0,
-            proc_fdtype: 0,
+    fill_growing(zero, room, |buf| {
+        let bytes = c_bytes_for::<libc::proc_fdinfo>(buf.len())?;
+        // SAFETY: `buf` has `bytes` writable bytes, the size passed.
+        let n = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDLISTFDS,
+                0,
+                buf.as_mut_ptr().cast(),
+                bytes,
+            )
         };
-        room
-    ];
-    let bytes = c_int::try_from(room * size_of::<libc::proc_fdinfo>()).ok()?;
-    // SAFETY: `buf` has `bytes` writable bytes, the size passed.
-    let n = unsafe {
-        libc::proc_pidinfo(
-            pid,
-            libc::PROC_PIDLISTFDS,
-            0,
-            buf.as_mut_ptr().cast(),
-            bytes,
-        )
-    };
-    let n = usize::try_from(n).ok().filter(|n| *n > 0)?;
-    buf.truncate(n / size_of::<libc::proc_fdinfo>());
-    Some(buf)
+        // The answer counts bytes; a failure is negative, no fds is zero.
+        Some(usize::try_from(n).ok()? / size_of::<libc::proc_fdinfo>())
+    })
 }
 
 /// What `PROC_PIDFDVNODEPATHINFO` says about fd `fd` of process `pid`;
@@ -638,6 +665,55 @@ mod tests {
                 env: Vec::new(),
             }
         );
+    }
+
+    /// A `fill` over `available` items: writes as many as fit and
+    /// answers how many it wrote, counting each call.
+    fn source(available: usize, calls: &mut usize) -> impl FnMut(&mut [u32]) -> Option<usize> + '_ {
+        move |buf| {
+            *calls += 1;
+            let n = available.min(buf.len());
+            for (i, slot) in buf.iter_mut().take(n).enumerate() {
+                *slot = u32::try_from(i).unwrap() + 1;
+            }
+            Some(n)
+        }
+    }
+
+    #[test]
+    fn fill_growing_with_room_to_spare_reads_once() {
+        let mut calls = 0;
+        let got = fill_growing(0, 8, source(5, &mut calls)).unwrap();
+        assert_eq!(got, vec![1, 2, 3, 4, 5]);
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn fill_growing_doubles_while_the_answer_fills_the_buffer() {
+        let mut calls = 0;
+        let got = fill_growing(0, 4, source(20, &mut calls)).unwrap();
+        assert_eq!(got, (1..=20).collect::<Vec<u32>>());
+        // 4, 8 and 16 come back full; 32 does not.
+        assert_eq!(calls, 4);
+    }
+
+    #[test]
+    fn fill_growing_on_an_exact_fit_reads_again() {
+        let mut calls = 0;
+        let got = fill_growing(0, 4, source(4, &mut calls)).unwrap();
+        assert_eq!(got, vec![1, 2, 3, 4]);
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn fill_growing_with_nothing_is_empty() {
+        let mut calls = 0;
+        assert_eq!(fill_growing(0, 0, source(0, &mut calls)), Some(vec![]));
+    }
+
+    #[test]
+    fn fill_growing_on_a_failed_fill_is_none() {
+        assert_eq!(fill_growing(0u32, 4, |_| None), None);
     }
 
     #[test]
