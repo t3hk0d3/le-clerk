@@ -20,7 +20,12 @@ expect_file() {
 expect_file docs/index.html
 while read -r md; do
 	expect_file "docs/${md%.md}.html"
-done < <(grep -o '([a-z-]*\.md)' "$repo/docs/SUMMARY.md" | tr -d '()')
+done < <(grep -oE '\([^)]+\.md\)' "$repo/docs/SUMMARY.md" | tr -d '()')
+
+if [[ -f "$out/docs/cli.html" ]]; then
+	grep -qF 'github.com/t3hk0d3/le-clerk/edit/main/docs/cli.md"' "$out/docs/cli.html" ||
+		fail "docs/cli.html edit link does not point at docs/cli.md"
+fi
 
 leaks="$(find "$out" \( -path '*superpowers*' -o -name canvas.json -o -name '*.dc.html' \) -print)"
 [[ -z "$leaks" ]] || fail "unpublishable files in output: $leaks"

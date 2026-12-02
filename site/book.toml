@@ -2,12 +2,17 @@
 title = "Le Clerk docs"
 authors = ["Igor Yamolov"]
 language = "en"
+# The staging copy keeps the repo's docs/ name, so {path} in the edit URL is repo-relative.
+src = "docs"
+
+[build]
+create-missing = false
 
 [output.html]
 default-theme = "light"
 preferred-dark-theme = "navy"
 git-repository-url = "https://github.com/t3hk0d3/le-clerk"
-edit-url-template = "https://github.com/t3hk0d3/le-clerk/edit/main/docs/{path}"
+edit-url-template = "https://github.com/t3hk0d3/le-clerk/edit/main/{path}"
 site-url = "/le-clerk/docs/"
 additional-css = ["theme/clerk.css"]
 additional-js = ["theme/clerk.js"]

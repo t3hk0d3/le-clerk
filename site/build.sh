@@ -34,11 +34,15 @@ mkdir -p "$out"
 # Docs book.
 cp "$repo/site/book.toml" "$stage/"
 cp -r "$repo/site/theme" "$stage/"
-mkdir "$stage/src"
-cp "$repo/docs/SUMMARY.md" "$repo/docs/demo.gif" "$stage/src/"
+mkdir "$stage/docs"
+cp "$repo/docs/SUMMARY.md" "$repo/docs/demo.gif" "$stage/docs/"
 while read -r md; do
-	cp "$repo/docs/$md" "$stage/src/"
-done < <(grep -o '([a-z-]*\.md)' "$repo/docs/SUMMARY.md" | tr -d '()')
+	if [[ ! -f "$repo/docs/$md" ]]; then
+		echo "error: docs/SUMMARY.md lists $md, which does not exist" >&2
+		exit 1
+	fi
+	cp "$repo/docs/$md" "$stage/docs/"
+done < <(grep -oE '\([^)]+\.md\)' "$repo/docs/SUMMARY.md" | tr -d '()')
 mdbook build "$stage" -d "$out/docs"
 
 # Fonts, shared by the book and the landing page.

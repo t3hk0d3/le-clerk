@@ -99,4 +99,5 @@ img { max-width: 100%; height: auto; display: block; }
 	.ticket { position: relative; width: auto; margin: 20px 8px 0; transform: none; }
 	.stamp { position: static; display: inline-block; margin-top: 12px; }
 	.install { grid-template-columns: minmax(0, 1fr); padding: 28px 20px; }
+	.code-block pre { padding-top: 48px; }
 }
