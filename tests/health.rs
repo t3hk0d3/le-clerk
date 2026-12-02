@@ -276,6 +276,15 @@ mod service_http {
     }
 }
 
+/// Wait until `pid`, a shell that said it is ready, has run `exec sleep`.
+fn until_sleeping(pid: u32) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while platform::process(pid).is_none_or(|p| p.command != "sleep") {
+        assert!(Instant::now() < deadline, "{pid} never ran sleep");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 mod device_not_open {
     use super::*;
 
@@ -299,6 +308,7 @@ mod device_not_open {
             .unwrap()
             .read_exact(&mut byte)
             .unwrap();
+        until_sleeping(child.id());
     }
 
     #[test]
@@ -391,6 +401,7 @@ mod not_open {
                 .unwrap()
                 .read_exact(&mut byte)
                 .unwrap();
+            until_sleeping(child.id());
             Self(child)
         }
 

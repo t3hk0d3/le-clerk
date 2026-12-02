@@ -8240,8 +8240,8 @@ mod cli {
                     let env = Env::new();
                     bench(&env);
                     let shown = env.tty(&format!(
-                        "{COLOURED} timeout 2 \"$CLERK\" acquire otbr --for 10m --wait \
-                         < /dev/null > /dev/null"
+                        "{COLOURED} \"$CLERK\" acquire otbr --for 10m --wait \
+                         < /dev/null > /dev/null & sleep 2; kill $!; wait"
                     ));
                     let style = prefix(&format!("{}", "X".yellow()));
                     assert!(shown.contains(&format!("{style}⚠ unhealthy")), "{shown:?}");
@@ -8253,8 +8253,8 @@ mod cli {
                     bench(&env);
                     let err = env.home().join("err.txt");
                     let shown = env.tty(&format!(
-                        "{COLOURED} timeout 2 \"$CLERK\" acquire otbr --for 10m --wait \
-                         < /dev/null 2> '{0}'; cat '{0}'",
+                        "{COLOURED} \"$CLERK\" acquire otbr --for 10m --wait \
+                         < /dev/null 2> '{0}' & sleep 2; kill $!; wait; cat '{0}'",
                         err.display()
                     ));
                     assert!(shown.contains("⚠ unhealthy"), "{shown:?}");

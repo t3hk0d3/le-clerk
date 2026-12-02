@@ -240,7 +240,7 @@ impl Drop for Env {
     }
 }
 
-/// A shell snippet running on a pseudo-terminal of its own, so clerk's
+/// A bash snippet running on a pseudo-terminal of its own, so clerk's
 /// stdin, stdout and stderr are a terminal (with echo off, as `script`
 /// gives a piped stdin). `$CLERK` names the clerk binary. Dropping it
 /// kills the shell.
@@ -261,7 +261,10 @@ impl Tty {
 
     /// [`Tty::spawn_with`] for the clerk home `home`.
     pub fn spawn_in(home: &Path, sh: &str, vars: &[(&str, &str)]) -> Self {
-        let mut cmd = StdCommand::new("sh");
+        // bash, as `script` ran it via `$SHELL`: on Ctrl+C a bash waiting
+        // for a command that survives SIGINT exits with that command's
+        // code, where dash dies of the signal.
+        let mut cmd = StdCommand::new("bash");
         cmd.args(["-c", sh])
             .env("CLERK", env!("CARGO_BIN_EXE_clerk"))
             .env("CLERK_HOME", home)
