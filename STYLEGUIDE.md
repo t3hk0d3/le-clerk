@@ -87,3 +87,20 @@ The single styleguide for this project. Every task and plan follows it.
 - A store vocabulary change (a new enum text or JSON shape in a row, migration
   or not) bumps `VOCABULARY_VERSION` (`src/store/mod.rs`): a binary older than
   its data refuses the database with `store_too_new`.
+
+## Website
+- Site sources live in `site/`: the landing page, its assets, the mdBook
+  config and theme, and the build and test scripts. The docs themselves stay
+  in `docs/`.
+- The landing page is plain HTML and CSS with no build step and no framework.
+- Colours and font families are CSS custom properties, defined once in the
+  `:root` of each stylesheet.
+- Fonts are self-hosted woff2 files with their licence beside them. The page
+  makes no third-party requests.
+- Every `<img>` has alt text.
+- Layouts work from 360 px wide up with no horizontal scroll.
+- Links and asset paths are relative, so the site works under any prefix.
+  Open Graph and canonical URLs are the exception.
+- Scripts in `site/` are bash with `set -euo pipefail` and pass `shellcheck`.
+- Tool versions are pinned once, at the top of `site/build.sh`; the Pages
+  workflow reads them from there.
