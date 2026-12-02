@@ -134,17 +134,22 @@ M3. **Check the IOKit identity on real hardware.** The clerk reads the USB
     identity through IOKit: `IOSerialBSDClient`, then its
     `IOUSBHostInterface` parent (`bInterfaceNumber`), then the
     `IOUSBHostDevice` above it (`idVendor`, `idProduct`,
-    `USB Serial Number`). Register the board and confirm the identity the
-    clerk reports matches `ioreg -p IOUSB -l -w0`. A CDC-ACM board usually
+    `USB Serial Number`). Register the board, then run
+    `sqlite3 ~/.local/state/clerk/clerk.db "select id, identity from units"`
+    (the database is `$CLERK_HOME/state/clerk.db` when `CLERK_HOME` is set).
+    Expect the board's `identity` to be a USB object with vendor, product,
+    serial and interface, not null, matching `ioreg -p IOUSB -l -w0`. A CDC-ACM board usually
     reports interface `01` (the data interface) on macOS where Linux shows
     `00`. That is expected: identity is per machine.
 M4. **`/dev/tty.X` is a duplicate.** Run
     `clerk unit add macboards board-b --path /dev/tty.X`. Expect a duplicate
     error naming `board-a`.
-M5. **`screen /dev/tty.X` makes the check unhealthy.** Run
-    `screen /dev/tty.X 115200` in another terminal. Expect
-    `clerk status macboards/board-a` to show the unit unhealthy because
-    `screen` has it open; quit `screen` and expect it healthy again.
+M5. **An open `/dev/tty.X` makes the check unhealthy.** Run
+    `python3 -c 'import os,time; os.open("/dev/tty.X", os.O_RDWR|os.O_NONBLOCK); time.sleep(600)'`
+    in another terminal (non-blocking, so `open()` does not wait for
+    carrier as `screen` can). Expect `clerk status macboards/board-a` to show
+    the unit unhealthy, naming the `python3` process; stop it and expect the
+    unit healthy again.
 M6. **Two sessions queue.** Lease the unit from one Claude Code session; a
     second session asks for it, queues, and is woken when the first
     releases.

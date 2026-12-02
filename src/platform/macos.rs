@@ -586,16 +586,29 @@ pub fn twin(path: &Path) -> Option<PathBuf> {
     (!rest.is_empty()).then(|| PathBuf::from(format!("{to}{rest}")))
 }
 
-/// The path duplicate detection compares: `/dev/tty.<rest>` becomes
-/// `/dev/cu.<rest>` by name, even when the node does not exist; any other
-/// path has symlinks resolved, or is itself when it does not exist.
-#[must_use]
-pub fn canonical_device_path(path: &Path) -> PathBuf {
-    let path = match twin(path) {
+/// `/dev/tty.<rest>` as `/dev/cu.<rest>` by name; any other path as is.
+fn as_cu(path: &Path) -> PathBuf {
+    match twin(path) {
         Some(other) if path.to_str().is_some_and(|p| p.starts_with("/dev/tty.")) => other,
         _ => path.to_path_buf(),
-    };
-    fs::canonicalize(&path).unwrap_or(path)
+    }
+}
+
+/// [`canonical_device_path`] with the symlink resolver given, so a link to
+/// a `tty.` node can be tested without a device.
+fn canonical_with(path: &Path, resolve: impl Fn(&Path) -> io::Result<PathBuf>) -> PathBuf {
+    let path = as_cu(path);
+    // A link may point at a `tty.` node: map what it resolves to as well.
+    resolve(&path).map_or(path, |real| as_cu(&real))
+}
+
+/// The path duplicate detection compares: `/dev/tty.<rest>` becomes
+/// `/dev/cu.<rest>` by name, even when the node does not exist, and so does
+/// the `/dev/tty.<rest>` a symlink resolves to; any other path has symlinks
+/// resolved, or is itself when it does not exist.
+#[must_use]
+pub fn canonical_device_path(path: &Path) -> PathBuf {
+    canonical_with(path, fs::canonicalize)
 }
 
 #[cfg(test)]
@@ -613,6 +626,24 @@ mod tests {
             a.push(0);
         }
         a
+    }
+
+    #[test]
+    fn a_symlink_to_a_tty_node_maps_to_the_cu_twin() {
+        let resolve = |_: &Path| Ok(PathBuf::from("/dev/tty.usbserial-1"));
+        assert_eq!(
+            canonical_with(Path::new("/tmp/mylink"), resolve),
+            PathBuf::from("/dev/cu.usbserial-1")
+        );
+    }
+
+    #[test]
+    fn an_unresolvable_tty_path_maps_by_name() {
+        let resolve = |_: &Path| Err(io::Error::from(io::ErrorKind::NotFound));
+        assert_eq!(
+            canonical_with(Path::new("/dev/tty.x"), resolve),
+            PathBuf::from("/dev/cu.x")
+        );
     }
 
     #[test]
