@@ -1,0 +1,42 @@
+/* Le Clerk palette and type for the mdBook light theme. */
+@font-face { font-family: "Fraunces"; font-weight: 600 700; font-display: swap; src: url("../../fonts/fraunces-latin-700-normal.woff2") format("woff2"); }
+@font-face { font-family: "Inter"; font-weight: 400; font-display: swap; src: url("../../fonts/inter-latin-400-normal.woff2") format("woff2"); }
+@font-face { font-family: "Inter"; font-weight: 700; font-display: swap; src: url("../../fonts/inter-latin-700-normal.woff2") format("woff2"); }
+@font-face { font-family: "IBM Plex Mono"; font-weight: 400; font-display: swap; src: url("../../fonts/ibm-plex-mono-latin-400-normal.woff2") format("woff2"); }
+
+:root {
+	--clerk-paper: #FBF8F2;
+	--clerk-paper-deep: #F3EADB;
+	--clerk-ink: #1E1B16;
+	--clerk-accent: #9B2C22;
+	--clerk-card: #FFFDF8;
+	--clerk-border: #E6DCCB;
+	--clerk-muted: #4A4338;
+	--clerk-serif: "Fraunces", Georgia, serif;
+	--clerk-sans: "Inter", system-ui, sans-serif;
+	--clerk-mono: "IBM Plex Mono", ui-monospace, monospace;
+	--mono-font: var(--clerk-mono);
+}
+
+.light {
+	--bg: var(--clerk-paper);
+	--fg: var(--clerk-ink);
+	--sidebar-bg: var(--clerk-paper-deep);
+	--sidebar-fg: var(--clerk-ink);
+	--sidebar-active: var(--clerk-accent);
+	--sidebar-header-border-color: var(--clerk-accent);
+	--links: var(--clerk-accent);
+	--inline-code-color: var(--clerk-ink);
+	--quote-bg: var(--clerk-card);
+	--quote-border: var(--clerk-border);
+	--table-header-bg: var(--clerk-paper-deep);
+	--table-alternate-bg: var(--clerk-card);
+	--table-border-color: var(--clerk-border);
+	--icons: var(--clerk-muted);
+	--icons-hover: var(--clerk-ink);
+}
+
+html { font-family: var(--clerk-sans); }
+.content h1, .content h2, .content h3, .menu-title { font-family: var(--clerk-serif); }
+.clerk-home { align-self: center; line-height: var(--menu-bar-height); margin-inline-start: 1em; font-family: var(--clerk-serif); font-weight: 700; color: var(--icons); text-decoration: none; }
+.clerk-home:hover { color: var(--icons-hover); }

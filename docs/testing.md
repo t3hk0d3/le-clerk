@@ -12,7 +12,7 @@ cargo fmt --check
 ```
 
 Tests live in `tests/<area>.rs`, one `mod` per method and scenario, one
-`#[test]` per effect (see [STYLEGUIDE.md](../STYLEGUIDE.md)). Every test runs
+`#[test]` per effect (see [STYLEGUIDE.md](https://github.com/t3hk0d3/le-clerk/blob/main/STYLEGUIDE.md)). Every test runs
 against its own temporary `CLERK_HOME`; none touches your daemon. `cargo test
 --test plugin` checks the plugin's files (hooks, skill) against the code.
 The README demo is rebuilt with `scripts/demo/` (see its README).

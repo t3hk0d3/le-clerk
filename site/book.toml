@@ -1,0 +1,13 @@
+[book]
+title = "Le Clerk docs"
+authors = ["Igor Yamolov"]
+language = "en"
+
+[output.html]
+default-theme = "light"
+preferred-dark-theme = "navy"
+git-repository-url = "https://github.com/t3hk0d3/le-clerk"
+edit-url-template = "https://github.com/t3hk0d3/le-clerk/edit/main/docs/{path}"
+site-url = "/le-clerk/docs/"
+additional-css = ["theme/clerk.css"]
+additional-js = ["theme/clerk.js"]
