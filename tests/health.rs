@@ -13,6 +13,7 @@ use leclerk::health::{self, Checked, HealthChecker, HealthContext, HealthResult,
 use leclerk::model::{
     BuiltinCheck, Check, HealthSpec, Host, ResourceId, ServiceMode, UnitId, UnitSettings,
 };
+use leclerk::platform;
 use leclerk::scheduler::checks::{CHECK_CONCURRENCY, CheckJob, CheckPool, CheckTicket};
 use leclerk::scheduler::{HealthProbe, liveness};
 
@@ -436,8 +437,7 @@ mod not_open {
                 .parse()
                 .unwrap();
             let deadline = Instant::now() + Duration::from_secs(5);
-            while fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|c| c.trim() != "sleep")
-            {
+            while platform::process(pid).is_some_and(|p| p.command != "sleep") {
                 assert!(Instant::now() < deadline, "the orphan never ran sleep");
                 thread::sleep(Duration::from_millis(10));
             }
@@ -786,7 +786,7 @@ mod custom_command {
         let cmd = format!(
             "printf '%s' \"$CLERK_UNIT_PATH\" > {out}; \
              printf '%s|%s' \"$CLERK_RESOURCE\" \"$CLERK_UNIT\" > {out}.ids; \
-             tr '\\0' ' ' < /proc/$$/cmdline > {argv}",
+             ps -ww -o args= -p $$ > {argv}",
             out = out.display(),
             argv = argv_out.display()
         );
@@ -900,13 +900,16 @@ mod custom_command {
         let msg = unhealthy(run(vec![custom(&cmd)], &s));
         assert!(start.elapsed() < Duration::from_secs(2));
         assert_eq!(msg, "timeout");
-        let pid = fs::read_to_string(&pidfile).unwrap().trim().to_owned();
-        let proc = PathBuf::from("/proc").join(pid);
+        let pid: u32 = fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
-        while proc.exists() && Instant::now() < deadline {
+        while platform::process(pid).is_some() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));
         }
-        assert!(!proc.exists(), "child still alive");
+        assert!(platform::process(pid).is_none(), "child still alive");
     }
 }
 

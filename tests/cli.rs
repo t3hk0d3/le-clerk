@@ -13,10 +13,11 @@ use fs4::fs_std::FileExt;
 use leclerk::client::{ApiError, Client};
 use leclerk::config::Paths;
 use leclerk::model::{Caller, HolderRef};
+use leclerk::platform;
 use leclerk::scope::ProjectResolver;
 use serde_json::{Value, json};
 
-use common::{AgentHosts, TestEnv};
+use common::{AgentHosts, TestEnv, Tty};
 
 /// Upper bound for one command; generous so a loaded machine never flakes.
 const PATIENCE: Duration = Duration::from_secs(30);
@@ -112,21 +113,13 @@ impl Env {
         self.paths().socket.exists() || self.paths().db.exists()
     }
 
-    /// Run the shell snippet `sh` under `script`, so clerk's stdin and
-    /// stdout are a terminal. `$CLERK` names the clerk binary. Returns
-    /// what the terminal showed.
+    /// Run the shell snippet `sh` on a terminal of its own, so clerk's
+    /// stdin and stdout are a terminal. `$CLERK` names the clerk binary.
+    /// Returns what the terminal showed.
     fn tty(&self, sh: &str) -> String {
-        let out = Command::new("script")
-            .args(["-qec", sh, "/dev/null"])
-            .env("CLERK", env!("CARGO_BIN_EXE_clerk"))
-            .env("CLERK_HOME", self.home())
-            .env("NO_COLOR", "1")
-            .env_remove(SESSION_VAR)
-            .env_remove(CLAUDE_PID)
-            .timeout(PATIENCE)
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n")
+        Tty::spawn_in(self.home(), sh, &[("NO_COLOR", "1")])
+            .finish()
+            .1
     }
 
     /// Call the daemon directly, for set-up the CLI cannot do yet.
@@ -338,7 +331,7 @@ impl Orphan {
             .parse()
             .unwrap();
         let deadline = Instant::now() + PATIENCE;
-        while fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|c| c.trim() != "sleep") {
+        while platform::process(pid).is_some_and(|p| p.command != "sleep") {
             assert!(Instant::now() < deadline, "the opener never ran sleep");
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -1917,7 +1910,8 @@ mod cli {
                 let body: Value = serde_json::from_slice(&out.stdout).unwrap();
                 assert_eq!(body["running"], false);
                 let reason = body["reason"].as_str().unwrap();
-                assert!(reason.contains("107-byte limit"), "{reason}");
+                let limit = format!("{}-byte limit", leclerk::config::socket_path_max());
+                assert!(reason.contains(&limit), "{reason}");
             }
         }
     }
@@ -6440,8 +6434,7 @@ mod cli {
             use super::*;
 
             fn running(pid: &str) -> bool {
-                fs::read_to_string(format!("/proc/{pid}/stat"))
-                    .is_ok_and(|stat| !stat.rsplit(") ").next().unwrap().starts_with('Z'))
+                platform::process(pid.parse().unwrap()).is_some_and(|p| !p.zombie)
             }
 
             #[test]
@@ -6615,9 +6608,7 @@ mod cli {
                     .unwrap();
                 let pid = child.id();
                 let deadline = Instant::now() + PATIENCE;
-                while !fs::read_to_string(format!("/proc/{pid}/comm"))
-                    .is_ok_and(|c| c.trim() == "sleep")
-                {
+                while platform::process(pid).is_none_or(|p| p.command != "sleep") {
                     assert!(Instant::now() < deadline, "the opener never ran sleep");
                     std::thread::sleep(Duration::from_millis(10));
                 }
@@ -7209,7 +7200,7 @@ mod cli {
             use super::*;
 
             fn environ(pid: u64) -> Vec<String> {
-                fs::read(format!("/proc/{pid}/environ"))
+                platform::environ(u32::try_from(pid).unwrap())
                     .unwrap()
                     .split(|b| *b == 0)
                     .filter(|e| !e.is_empty())

@@ -2,10 +2,12 @@
 #![allow(dead_code)]
 
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File};
 use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command as StdCommand, Stdio};
+use std::process::{Child, Command as StdCommand, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -27,7 +29,7 @@ pub struct TestEnv {
 impl TestEnv {
     pub fn new() -> Self {
         Self {
-            home: TempDir::new().expect("create tempdir"),
+            home: short_tempdir(),
         }
     }
 
@@ -45,6 +47,28 @@ impl TestEnv {
             .env_remove(PID_VAR);
         cmd
     }
+}
+
+/// The longest system temp dir [`short_tempdir`] uses; anything deeper
+/// would leave too little of the Unix socket path limit for the clerk paths
+/// below it.
+const SHORT_BASE_MAX: usize = 20;
+
+/// A private temp dir (`clerk-test-<random>`) short enough for daemon
+/// sockets below it: in the system temp dir when that is short (`/tmp` on
+/// Linux), else in `/tmp` (macOS's `$TMPDIR` is deep below
+/// `/var/folders`).
+pub fn short_tempdir() -> TempDir {
+    let system = std::env::temp_dir();
+    let base = if system.as_os_str().len() <= SHORT_BASE_MAX {
+        system
+    } else {
+        PathBuf::from("/tmp")
+    };
+    tempfile::Builder::new()
+        .prefix("clerk-test-")
+        .tempdir_in(base)
+        .expect("create tempdir")
 }
 
 /// Insert a lease row for `unit` directly, bypassing the scheduler.
@@ -216,11 +240,13 @@ impl Drop for Env {
     }
 }
 
-/// A shell snippet running under `script`, so clerk's stdin and stdout are
-/// a terminal. `$CLERK` names the clerk binary. Dropping it kills `script`.
+/// A shell snippet running on a pseudo-terminal of its own, so clerk's
+/// stdin, stdout and stderr are a terminal (with echo off, as `script`
+/// gives a piped stdin). `$CLERK` names the clerk binary. Dropping it
+/// kills the shell.
 pub struct Tty {
     child: Child,
-    stdin: Option<ChildStdin>,
+    stdin: Option<File>,
     shown: Arc<Mutex<Vec<u8>>>,
 }
 
@@ -235,25 +261,22 @@ impl Tty {
 
     /// [`Tty::spawn_with`] for the clerk home `home`.
     pub fn spawn_in(home: &Path, sh: &str, vars: &[(&str, &str)]) -> Self {
-        let mut child = StdCommand::new("script")
-            .args(["-qefc", sh, "/dev/null"])
+        let mut cmd = StdCommand::new("sh");
+        cmd.args(["-c", sh])
             .env("CLERK", env!("CARGO_BIN_EXE_clerk"))
             .env("CLERK_HOME", home)
             .env_remove(SESSION_VAR)
             .env_remove(PID_VAR)
-            .envs(vars.iter().copied())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let stdin = child.stdin.take();
-        let mut stdout = child.stdout.take().unwrap();
+            .envs(vars.iter().copied());
+        let (child, master) = spawn_on_pty(cmd);
+        let mut output = master.try_clone().unwrap();
         let shown = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&shown);
         std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
-            while let Ok(n) = stdout.read(&mut buf) {
+            // Ends on EOF or, on Linux, EIO once no process holds the
+            // terminal any more.
+            while let Ok(n) = output.read(&mut buf) {
                 if n == 0 {
                     break;
                 }
@@ -262,7 +285,7 @@ impl Tty {
         });
         Self {
             child,
-            stdin,
+            stdin: Some(master),
             shown,
         }
     }
@@ -299,7 +322,12 @@ impl Tty {
             if let Some(status) = self.child.try_wait().unwrap() {
                 // Let the reader drain what is left.
                 std::thread::sleep(Duration::from_millis(100));
-                return (status.code().unwrap_or(-1), self.shown());
+                // A shell killed by a signal reports 128 + the signal.
+                let code = status
+                    .code()
+                    .or_else(|| status.signal().map(|s| 128 + s))
+                    .unwrap_or(-1);
+                return (code, self.shown());
             }
             assert!(Instant::now() < deadline, "did not end:\n{}", self.shown());
             std::thread::sleep(Duration::from_millis(20));
@@ -312,4 +340,66 @@ impl Drop for Tty {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// Spawn `cmd` on a new pseudo-terminal: its stdin, stdout and stderr are
+/// the terminal, which is the controlling terminal of the new session it
+/// leads, with echo off. Returns the child and the terminal's master side.
+fn spawn_on_pty(mut cmd: StdCommand) -> (Child, File) {
+    let (mut master, mut slave): (libc::c_int, libc::c_int) = (-1, -1);
+    // SAFETY: openpty writes two fds through the pointers, which point at
+    // live locals; a null name, termios and window size are allowed.
+    let rc = unsafe {
+        libc::openpty(
+            &raw mut master,
+            &raw mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(rc, 0, "openpty: {}", std::io::Error::last_os_error());
+    // SAFETY: openpty just opened both fds and nothing else owns them.
+    let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+    // Other tests spawn processes concurrently: neither end may leak into
+    // them, so swap both for close-on-exec copies and close the originals.
+    let cloexec = |fd: OwnedFd| fd.try_clone().unwrap();
+    let (master, slave) = (cloexec(master), cloexec(slave));
+    echo_off(&slave);
+    cmd.stdin(Stdio::from(slave.try_clone().unwrap()))
+        .stdout(Stdio::from(slave.try_clone().unwrap()))
+        .stderr(Stdio::from(slave));
+    // SAFETY: the hook runs in the child between fork and exec and only
+    // calls login_tty, which makes the child a session leader with its
+    // stdin (the terminal) as controlling terminal.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::login_tty(0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = cmd.spawn().unwrap();
+    // Dropping `cmd` closes this process's copies of the terminal side, so
+    // reads of the master end once the child's processes are gone.
+    drop(cmd);
+    (child, File::from(master))
+}
+
+/// Turn echo off on the terminal `tty`.
+fn echo_off(tty: &OwnedFd) {
+    // SAFETY: `termios` is plain old data; tcgetattr fills it in.
+    let mut attrs: libc::termios = unsafe { std::mem::zeroed() };
+    // SAFETY: `tty` is an open terminal fd and `attrs` a live termios.
+    assert_eq!(
+        unsafe { libc::tcgetattr(tty.as_raw_fd(), &raw mut attrs) },
+        0
+    );
+    attrs.c_lflag &= !libc::ECHO;
+    // SAFETY: as above; `attrs` came from tcgetattr.
+    assert_eq!(
+        unsafe { libc::tcsetattr(tty.as_raw_fd(), libc::TCSANOW, &raw const attrs) },
+        0
+    );
 }

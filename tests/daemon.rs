@@ -19,6 +19,7 @@ use leclerk::model::{
     Caller, HealthSpec, HolderRef, Host, LeaseId, Priority, RequestId, ResourceId, ResourceType,
     Scope, UnitId, UnitSettings,
 };
+use leclerk::platform;
 use leclerk::scheduler::liveness::self_start_time;
 use leclerk::scheduler::{AcquireOutcome, AcquireRequest, Confirm, HealthProbe, Scheduler, Target};
 use leclerk::store::notices::NoticeFilter;
@@ -45,25 +46,19 @@ fn home_entry(home: &Path) -> Vec<u8> {
 
 /// True when `pid` exists and is not a zombie.
 fn alive(pid: u32) -> bool {
-    match fs::read_to_string(format!("/proc/{pid}/stat")) {
-        // The state follows the parenthesised command name.
-        Ok(stat) => stat
-            .rsplit_once(')')
-            .is_some_and(|(_, rest)| !rest.trim_start().starts_with('Z')),
-        Err(_) => false,
-    }
+    platform::process(pid).is_some_and(|p| !p.zombie)
 }
 
 /// Live processes whose environment holds `CLERK_HOME=<home>`.
 fn processes_under(home: &Path) -> Vec<u32> {
     let entry = home_entry(home);
-    let Ok(dir) = fs::read_dir("/proc") else {
+    let Ok(pids) = platform::pids() else {
         return Vec::new();
     };
-    dir.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u32>().ok())
+    pids.into_iter()
         .filter(|pid| {
-            fs::read(format!("/proc/{pid}/environ"))
-                .is_ok_and(|env| env.split(|b| *b == 0).any(|v| v == entry.as_slice()))
+            platform::environ(*pid)
+                .is_some_and(|env| env.split(|b| *b == 0).any(|v| v == entry.as_slice()))
         })
         .filter(|pid| alive(*pid))
         .collect()
@@ -74,10 +69,7 @@ fn daemons_under(home: &Path) -> Vec<u32> {
     processes_under(home)
         .into_iter()
         .filter(|pid| {
-            fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|cmd| {
-                let args: Vec<&[u8]> = cmd.split(|b| *b == 0).filter(|a| !a.is_empty()).collect();
-                args.len() == 2 && args[1] == b"daemon"
-            })
+            platform::args(*pid).is_some_and(|args| args.len() == 2 && args[1] == "daemon")
         })
         .collect()
 }
@@ -1387,14 +1379,14 @@ mod daemon {
         impl Relative {
             fn new(var: &'static str, value: &'static str) -> Self {
                 Self {
-                    cwd: TempDir::new().unwrap(),
+                    cwd: common::short_tempdir(),
                     vars: vec![(var, PathBuf::from(value))],
                 }
             }
 
             /// `var` set to an absolute directory inside the working directory.
             fn absolute(var: &'static str, dir: &str) -> Self {
-                let cwd = TempDir::new().unwrap();
+                let cwd = common::short_tempdir();
                 let abs = cwd.path().join(dir);
                 Self {
                     cwd,
@@ -1463,8 +1455,8 @@ mod daemon {
             let started = r.start();
             assert!(r.cwd.path().join(socket).exists(), "no socket at {socket}");
             assert_eq!(r.pid(), started);
-            let cwd = fs::read_link(format!("/proc/{started}/cwd")).unwrap();
-            assert_eq!(cwd, Path::new("/"));
+            let pid = u32::try_from(started).unwrap();
+            assert_eq!(platform::cwd(pid).unwrap(), Path::new("/"));
         }
 
         mod spawn {
@@ -2068,7 +2060,7 @@ mod single_instance {
 
     /// One state dir shared by environments that differ in their run
     /// directory (`XDG_RUNTIME_DIR`); `CLERK_HOME` is never set. Kept in a
-    /// short temp dir: socket paths are limited to 107 bytes.
+    /// short temp dir: socket paths are limited to `socket_path_max` bytes.
     struct Split {
         dir: TempDir,
         pids: std::sync::Mutex<Vec<u32>>,
@@ -2091,7 +2083,7 @@ mod single_instance {
     impl Split {
         fn new() -> Self {
             Self {
-                dir: TempDir::with_prefix("s").unwrap(),
+                dir: common::short_tempdir(),
                 pids: std::sync::Mutex::default(),
             }
         }

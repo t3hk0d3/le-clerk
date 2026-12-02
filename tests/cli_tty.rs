@@ -1,5 +1,5 @@
 //! The interactive leasing view, driven through a pseudo-terminal: each
-//! test runs `clerk` under `script -qefc` and types `\x03` (Ctrl+C) or
+//! test runs `clerk` on one (`common::Tty`) and types `\x03` (Ctrl+C) or
 //! `\x1d` (Ctrl+]) into it.
 
 mod common;

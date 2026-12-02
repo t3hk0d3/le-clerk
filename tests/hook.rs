@@ -145,7 +145,7 @@ struct Wedged {
 
 impl Wedged {
     fn new() -> Self {
-        let home = TempDir::new().unwrap();
+        let home = common::short_tempdir();
         let run = home.path().join("run");
         fs::create_dir_all(&run).unwrap();
         let listener = UnixListener::bind(paths_in(home.path()).socket).unwrap();
@@ -165,7 +165,7 @@ struct Slow {
 
 impl Slow {
     fn new() -> Self {
-        let home = TempDir::new().unwrap();
+        let home = common::short_tempdir();
         let run = home.path().join("run");
         fs::create_dir_all(&run).unwrap();
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -291,7 +291,7 @@ mod cli {
 
                 #[test]
                 fn exits_0_with_no_output_within_its_budget_never_starts_a_daemon_no_daemon() {
-                    let home = TempDir::new().unwrap();
+                    let home = common::short_tempdir();
                     for (event, budget) in EVENTS {
                         let (out, took) = run_hook(home.path(), event, &typical(event, "s1"), me());
                         assert_silent_within(&out, took, budget, event);
