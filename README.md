@@ -1,6 +1,8 @@
 # Le Clerk
 
-*"Un moment, s'il vous plaît… your esp32 is being prepared."*
+*"Please take a number… your esp32 is being prepared."*
+
+Website and docs: https://t3hk0d3.github.io/le-clerk/
 
 ![Two Claude Code agents want the API dev server's port: the first leases it, the second queues, ends its turn, and is woken with the port when the first releases it](docs/demo.gif)
 
@@ -137,6 +139,8 @@ Code.
   ([Trust model](docs/claude-code.md#trust-model))
 
 ## Documentation
+
+Rendered at https://t3hk0d3.github.io/le-clerk/docs/.
 
 - [Concepts](docs/concepts.md): resources and units, scopes, the lease
   lifecycle, priority, health checks, duplicates, notices, limits.
