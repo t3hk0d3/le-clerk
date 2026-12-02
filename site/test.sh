@@ -67,6 +67,78 @@ if grep -nE '\]\(\.\./' "$repo"/docs/*.md >&2; then
 	fail "docs link outside docs/ with a relative path (use an absolute GitHub URL)"
 fi
 
+# --- Landing page -------------------------------------------------------------
+
+for f in index.html style.css demo.gif fonts/OFL.txt; do
+	expect_file "$f"
+done
+
+if [[ -f "$out/index.html" ]] && ! python3 - "$out/index.html" <<'PY'
+import html.parser, re, sys
+
+page = open(sys.argv[1], encoding="utf-8").read()
+bad = []
+
+for text in ["Your agents, served in turn.", "A front desk for shared hardware",
+             ">Install<", "Star on GitHub", "TICKET No. 07",
+             "thread-bench, your turn.", "GRANTED", "Take a number",
+             "Linux, Rust 1.91 or later, a C compiler and git; Claude Code 2.1.214 or later for the plugin"]:
+    if text not in page:
+        bad.append(f"missing text: {text}")
+for text in ["macos", "two minutes", "plaît", "bureau", "accordé"]:
+    if text in page.lower():
+        bad.append(f"forbidden text: {text}")
+
+class Page(html.parser.HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.urls, self.imgs, self.install, self.in_install = [], [], [], False
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        for key in ("href", "src"):
+            if key in a:
+                self.urls.append((tag, a.get("rel"), a[key]))
+        if tag == "img":
+            self.imgs.append(a.get("alt") or "")
+        if a.get("id") == "install-commands":
+            self.in_install = True
+    def handle_endtag(self, tag):
+        if tag == "pre":
+            self.in_install = False
+    def handle_data(self, data):
+        if self.in_install:
+            self.install.append(data)
+
+p = Page()
+p.feed(page)
+for tag, rel, url in p.urls:
+    if url.startswith("/"):
+        bad.append(f"root-relative URL (breaks under /le-clerk/): {url}")
+    elif re.match(r"https?:", url):
+        if rel == "canonical" and url == "https://t3hk0d3.github.io/le-clerk/":
+            continue
+        if url.startswith("https://github.com/t3hk0d3/le-clerk"):
+            continue
+        bad.append(f"third-party or absolute URL: {url}")
+if any(not alt.strip() for alt in p.imgs):
+    bad.append("an <img> has no alt text")
+
+commands = [l.strip() for l in "".join(p.install).splitlines() if l.strip()]
+expected = ["git clone https://github.com/t3hk0d3/le-clerk.git", "cd le-clerk",
+            "cargo build --release", "install -m 755 target/release/clerk ~/.local/bin/clerk",
+            "claude plugin marketplace add t3hk0d3/le-clerk",
+            "claude plugin install leclerk@leclerk --scope user"]
+if commands != expected:
+    bad.append(f"install commands are {commands}, expected {expected}")
+
+for b in bad:
+    print(f"FAIL: index.html: {b}", file=sys.stderr)
+sys.exit(1 if bad else 0)
+PY
+then
+	failures=$((failures + 1))
+fi
+
 # --- Result -----------------------------------------------------------------
 
 if ((failures > 0)); then

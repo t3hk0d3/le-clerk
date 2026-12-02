@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Le Clerk: shared hardware for coding agents</title>
+<link rel="stylesheet" href="style.css">
+<link rel="preload" href="fonts/fraunces-latin-700-normal.woff2" as="font" type="font/woff2" crossorigin>
+</head>
+<body>
+<header class="nav">
+	<a class="wordmark" href="./">Le Clerk</a>
+	<nav aria-label="Site">
+		<a href="docs/">Docs</a>
+		<a href="docs/cli.html">CLI reference</a>
+		<a href="docs/claude-code.html">Claude Code</a>
+		<a class="nav-github" href="https://github.com/t3hk0d3/le-clerk">GitHub</a>
+	</nav>
+</header>
+
+<main>
+<section class="hero">
+	<p class="eyebrow">A front desk for shared hardware</p>
+	<h1>Your agents, served in turn.</h1>
+	<p class="pitch">Let your coding agents share dev boards, ports and tokens without stepping on each other. Le Clerk leases each thing to one agent at a time, queues the rest, and wakes them when it's their turn.</p>
+	<div class="actions">
+		<a class="button button-primary" href="#install">Install</a>
+		<a class="button button-secondary" href="https://github.com/t3hk0d3/le-clerk">Star on GitHub</a>
+	</div>
+
+	<div class="stage">
+		<figure class="window">
+			<img src="demo.gif" width="1078" height="585" alt="Two Claude Code agents want the API dev server's port: the first leases it, the second queues, ends its turn, and is woken with the port when the first releases it">
+		</figure>
+		<div class="ticket" aria-label="Example grant ticket">
+			<div class="ticket-head"><span>TICKET No. 07</span><span>c6-boards</span></div>
+			<p class="ticket-title">thread-bench, your turn.</p>
+			<p class="ticket-body">granted c6-a<br>note "OTA build 0.6"</p>
+			<span class="stamp">GRANTED</span>
+		</div>
+	</div>
+</section>
+
+<section class="problem">
+	<h2>The problem</h2>
+	<p>Run a few Claude Code sessions on one machine and they start tripping over each other. Two agents flash the same board at once. One asks another "are you done with /dev/ttyACM0?" and waits for an answer that never comes. A session crashes and the board it held stays "taken" in everyone's notes.</p>
+	<p>Le Clerk replaces the chat with a lease. An agent asks for "a C6 board for 20 minutes" and gets a specific free one with instructions on how to use it, or a place in the queue. When it is done, or dies, the board goes to whoever is next.</p>
+</section>
+
+<section class="features">
+	<h2>What the desk does for you</h2>
+	<div class="cards">
+		<article class="card"><p class="label">FORM A-1 · POOLS</p><h3>Any free unit, first</h3><p>Ask for a kind of board, get any free one that passes its health check. Nobody queues while a twin sits idle.</p></article>
+		<article class="card"><p class="label">FORM A-2 · QUEUE</p><h3>Woken, not polled</h3><p>Waiting sessions go idle, and a background hook wakes them when their turn comes. Waiting costs nothing.</p></article>
+		<article class="card"><p class="label">FORM A-3 · CRASH-SAFE</p><h3>Nothing leaks</h3><p>A lease lives as long as the session holding it. Kill the session and the board is free a minute later.</p></article>
+		<article class="card"><p class="label">FORM B-1 · NOTES</p><h3>Notes travel with the board</h3><p>What's flashed, what's broken: the next grant shows it, and <code>clerk history</code> says who had it before.</p></article>
+		<article class="card"><p class="label">FORM B-2 · BENCHES</p><h3>Hand off to a soak</h3><p>A soak or container can hold its lease past the agent's session, until that process exits.</p></article>
+		<article class="card"><p class="label">FORM B-3 · LIGHT</p><h3>A CLI and one skill</h3><p>No MCP server sitting in every conversation. People and scripts use the same CLI, with <code>clerk run</code>.</p></article>
+	</div>
+</section>
+
+<section class="install" id="install">
+	<div class="install-intro">
+		<h2>Take a number</h2>
+		<p>Linux, Rust 1.91 or later, a C compiler and git; Claude Code 2.1.214 or later for the plugin.</p>
+	</div>
+	<div class="install-commands">
+		<div class="code-block">
+			<button type="button" class="copy" data-copy="install-commands" hidden>Copy</button>
+<pre id="install-commands"><code>git clone https://github.com/t3hk0d3/le-clerk.git
+cd le-clerk
+cargo build --release
+install -m 755 target/release/clerk ~/.local/bin/clerk
+claude plugin marketplace add t3hk0d3/le-clerk
+claude plugin install leclerk@leclerk --scope user</code></pre>
+		</div>
+		<p>Then restart Claude Code. <a href="docs/claude-code.html">Full install and upgrade notes</a></p>
+	</div>
+</section>
+</main>
+
+<footer class="footer">
+	<span>Le Clerk is free software under the AGPL-3.0-only licence.</span>
+	<nav aria-label="Footer">
+		<a href="docs/">Docs</a>
+		<a href="https://github.com/t3hk0d3/le-clerk">GitHub</a>
+	</nav>
+</footer>
+
+<script>
+// Copy buttons: hidden until this runs, so the page works without it.
+document.querySelectorAll("button.copy").forEach(function (button) {
+	if (!navigator.clipboard) return;
+	button.hidden = false;
+	button.addEventListener("click", function () {
+		var text = document.getElementById(button.dataset.copy).textContent;
+		navigator.clipboard.writeText(text).then(function () {
+			button.textContent = "Copied";
+			setTimeout(function () { button.textContent = "Copy"; }, 1500);
+		});
+	});
+});
+</script>
+</body>
+</html>
