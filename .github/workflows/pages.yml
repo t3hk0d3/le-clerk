@@ -1,0 +1,57 @@
+name: Website
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "site/**"
+      - "docs/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install mdBook and lychee (versions pinned in site/build.sh)
+        run: |
+          mdbook_version="$(sed -n 's/^MDBOOK_VERSION=//p' site/build.sh)"
+          lychee_version="$(sed -n 's/^LYCHEE_VERSION=//p' site/build.sh)"
+          bin="$HOME/.local/bin"
+          mkdir -p "$bin"
+          curl -fsSL "https://github.com/rust-lang/mdBook/releases/download/v${mdbook_version}/mdbook-v${mdbook_version}-x86_64-unknown-linux-gnu.tar.gz" | tar -xz -C "$bin"
+          curl -fsSL "https://github.com/lycheeverse/lychee/releases/download/lychee-v${lychee_version}/lychee-x86_64-unknown-linux-gnu.tar.gz" | tar -xz -C "$bin" --strip-components=1 lychee-x86_64-unknown-linux-gnu/lychee
+          echo "$bin" >> "$GITHUB_PATH"
+
+      - name: Build
+        run: site/build.sh
+
+      - name: Test
+        run: site/test.sh
+
+      - uses: actions/configure-pages@v6
+
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5
