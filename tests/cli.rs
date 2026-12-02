@@ -120,6 +120,7 @@ impl Env {
             .args(["-qec", sh, "/dev/null"])
             .env("CLERK", env!("CARGO_BIN_EXE_clerk"))
             .env("CLERK_HOME", self.home())
+            .env("NO_COLOR", "1")
             .env_remove(SESSION_VAR)
             .env_remove(CLAUDE_PID)
             .timeout(PATIENCE)
