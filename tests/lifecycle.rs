@@ -2452,6 +2452,7 @@ mod process_held {
             }
         }
 
+        #[cfg(target_os = "linux")]
         mod on_a_kernel_thread {
             use super::*;
 

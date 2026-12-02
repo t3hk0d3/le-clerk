@@ -2157,6 +2157,7 @@ mod duplicate_handling {
     }
 }
 
+#[cfg(target_os = "linux")]
 /// Fake sysfs where char device 1:3 (`/dev/null`) sits on a USB device,
 /// with `serial` when given.
 fn usb_sysfs(dir: &Path, serial: Option<&str>) -> PathBuf {
@@ -2175,8 +2176,10 @@ fn usb_sysfs(dir: &Path, serial: Option<&str>) -> PathBuf {
     sysfs
 }
 
+#[cfg(target_os = "linux")]
 struct NoProbe;
 
+#[cfg(target_os = "linux")]
 impl leclerk::scheduler::HealthProbe for NoProbe {
     fn check(
         &self,
@@ -2189,6 +2192,7 @@ impl leclerk::scheduler::HealthProbe for NoProbe {
     }
 }
 
+#[cfg(target_os = "linux")]
 /// Links `<dir>/dev/serial/<kind>/<name>` to `/dev/null` (char device 1:3).
 fn serial_link(dir: &Path, kind: &str, name: &str) -> PathBuf {
     let parent = dir.join("dev/serial").join(kind);
@@ -2198,6 +2202,7 @@ fn serial_link(dir: &Path, kind: &str, name: &str) -> PathBuf {
     link
 }
 
+#[cfg(target_os = "linux")]
 mod unit_add_and_update_device_path {
     use super::*;
 
@@ -2480,6 +2485,20 @@ mod unit_add_and_update_device_path {
 mod update_unit_exclude_self {
     use super::*;
 
+    /// A USB source that finds no USB device: an empty sysfs tree under
+    /// `dir` on Linux, the system's on macOS.
+    #[cfg(target_os = "linux")]
+    fn empty_usb(dir: &Path) -> UsbSource {
+        let sysfs = dir.join("sys");
+        std::fs::create_dir(&sysfs).unwrap();
+        UsbSource::sysfs(sysfs)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn empty_usb(_dir: &Path) -> UsbSource {
+        UsbSource::system()
+    }
+
     // A real USB serial needs a device node (mknod, root). A symlink to the
     // same file reaches the same code path: the new identity matches the
     // unit's own old one (canonical path and inode), which must not count
@@ -2491,11 +2510,8 @@ mod update_unit_exclude_self {
         std::fs::write(&real, "").unwrap();
         let alias = dir.path().join("alias");
         std::os::unix::fs::symlink(&real, &alias).unwrap();
-        let sysfs = dir.path().join("sys");
-        std::fs::create_dir(&sysfs).unwrap();
-
         let clock = Arc::new(ManualClock::new(1));
-        let inv = Inventory::with_usb(clock, UsbSource::sysfs(sysfs));
+        let inv = Inventory::with_usb(clock, empty_usb(dir.path()));
         let mut store = Store::open_in_memory().unwrap();
         let who = caller(None);
         let patch = UnitPatch {

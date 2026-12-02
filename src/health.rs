@@ -869,6 +869,59 @@ mod tests {
         assert!(!holds(&open_file(5, 9, None), &targets((1, 2), None)));
     }
 
+    mod session_of {
+        use super::*;
+
+        /// `sleep 30` with `env` applied, killed and reaped when dropped.
+        struct Sleeper(Child);
+
+        impl Sleeper {
+            /// Spawns it and waits until it has exec'd `sleep` and its
+            /// arguments are readable (so its environment is too).
+            fn spawn(env: impl FnOnce(&mut Command) -> &mut Command) -> Self {
+                let mut cmd = Command::new("sleep");
+                cmd.arg("30");
+                let kid = Self(env(&mut cmd).spawn().unwrap());
+                let pid = kid.0.id();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !(platform::process(pid).is_some_and(|p| p.command == "sleep")
+                    && platform::args(pid).is_some_and(|args| !args.is_empty()))
+                {
+                    assert!(Instant::now() < deadline, "sleep never started");
+                    thread::sleep(Duration::from_millis(10));
+                }
+                kid
+            }
+        }
+
+        impl Drop for Sleeper {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        mod on_a_child_with_the_session_variable {
+            use super::*;
+
+            #[test]
+            fn returns_it() {
+                let kid = Sleeper::spawn(|c| c.env(SESSION_VAR, "s-test"));
+                assert_eq!(session_of(kid.0.id()), Some("s-test".into()));
+            }
+        }
+
+        mod on_a_child_without_it {
+            use super::*;
+
+            #[test]
+            fn is_none() {
+                let kid = Sleeper::spawn(|c| c.env_remove(SESSION_VAR));
+                assert_eq!(session_of(kid.0.id()), None);
+            }
+        }
+    }
+
     #[test]
     fn tcp_connect_still_reaches_a_listener() {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();

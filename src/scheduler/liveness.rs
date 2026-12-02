@@ -225,3 +225,89 @@ impl Scheduler {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::process::{Child, Command};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    /// Polls `f` until it gives `Some`, for up to five seconds.
+    fn eventually<T>(mut f: impl FnMut() -> Option<T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(v) = f() {
+                return v;
+            }
+            assert!(Instant::now() < deadline, "condition never held");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// A child, killed and reaped when dropped.
+    struct Kid(Child);
+
+    impl Drop for Kid {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    mod process_alive {
+        use super::*;
+
+        mod on_a_live_process_with_its_start_time {
+            use super::*;
+
+            #[test]
+            fn is_true() {
+                let kid = Kid(Command::new("sleep").arg("30").spawn().unwrap());
+                let pid = kid.0.id();
+                assert!(process_alive(pid, start_time(pid).unwrap()));
+            }
+        }
+
+        mod on_a_reused_pid {
+            use super::*;
+
+            /// The pid now names a process that started at another time
+            /// than the one recorded.
+            #[test]
+            fn is_false() {
+                let kid = Kid(Command::new("sleep").arg("30").spawn().unwrap());
+                let pid = kid.0.id();
+                let recorded = start_time(pid).unwrap() + 1;
+                assert!(!process_alive(pid, recorded));
+            }
+        }
+
+        mod on_a_zombie {
+            use super::*;
+
+            #[test]
+            fn is_false() {
+                let kid = Kid(Command::new("true").spawn().unwrap());
+                let pid = kid.0.id();
+                // Not waited for: once it exits it stays a zombie until reaped.
+                let zombie = eventually(|| platform::process(pid).filter(|p| p.zombie));
+                assert!(!process_alive(pid, zombie.start_time));
+            }
+        }
+
+        mod on_a_reaped_pid {
+            use super::*;
+
+            #[test]
+            fn is_false() {
+                let mut child = Command::new("true").spawn().unwrap();
+                let pid = child.id();
+                let recorded = start_time(pid).unwrap();
+                child.wait().unwrap();
+                assert!(!process_alive(pid, recorded));
+            }
+        }
+    }
+}

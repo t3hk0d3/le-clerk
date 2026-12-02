@@ -15,6 +15,15 @@ pub use linux::{
     process, self_start_time, twin,
 };
 
+#[cfg(target_os = "macos")]
+mod macos;
+
+#[cfg(target_os = "macos")]
+pub use macos::{
+    UsbSource, args, boot_id, canonical_device_path, cwd, environ, open_files, pids, process,
+    self_start_time, twin,
+};
+
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 compile_error!("Le Clerk runs on Linux and macOS only");
 
