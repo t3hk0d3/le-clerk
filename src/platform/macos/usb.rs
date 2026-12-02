@@ -106,7 +106,7 @@ impl CfObject {
         (!raw.is_null()).then_some(Self(raw))
     }
 
-    /// A CFString holding `s`.
+    /// A `CFString` holding `s`.
     fn string(s: &str) -> Option<Self> {
         let c = CString::new(s).ok()?;
         // SAFETY: `c` is NUL-terminated and outlives the call; a null
@@ -121,7 +121,7 @@ impl CfObject {
         unsafe { CFGetTypeID(self.0) }
     }
 
-    /// Its text, if it is a CFString.
+    /// Its text, if it is a `CFString`.
     fn to_text(&self) -> Option<String> {
         // SAFETY: no arguments; returns a constant.
         if self.cf_type_id() != unsafe { CFStringGetTypeID() } {
@@ -150,7 +150,7 @@ impl CfObject {
         text.to_str().ok().map(str::to_owned)
     }
 
-    /// Its value, if it is a CFNumber that fits an `i64`.
+    /// Its value, if it is a `CFNumber` that fits an `i64`.
     fn to_number(&self) -> Option<i64> {
         // SAFETY: no arguments; returns a constant.
         if self.cf_type_id() != unsafe { CFNumberGetTypeID() } {
