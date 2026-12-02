@@ -135,10 +135,10 @@ bad = []
 for text in ["Your agents, served in turn.", "A front desk for shared hardware",
              ">Install<", "Star on GitHub", "TICKET No. 07",
              "thread-bench, your turn.", "GRANTED", "Take a number",
-             "Linux, Rust 1.91 or later, a C compiler and git; Claude Code 2.1.214 or later for the plugin"]:
+             "Linux or macOS, Rust 1.91 or later, a C compiler and git; Claude Code 2.1.214 or later for the plugin"]:
     if text not in page:
         bad.append(f"missing text: {text}")
-for text in ["macos", "two minutes", "plaît", "bureau", "accordé"]:
+for text in ["two minutes", "plaît", "bureau", "accordé"]:
     if text in page.lower():
         bad.append(f"forbidden text: {text}")
 

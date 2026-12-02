@@ -57,7 +57,19 @@ Boards with a serial keep their `/dev/serial/by-id/…` paths.
 
 **`agent_unidentified` (2).** `CLAUDE_PID` is not set, or names no running
 process. Claude Code 2.1.214 or later sets it for Bash commands; update Claude
-Code. The clerk needs Linux: it reads `/proc`.
+Code. The clerk runs on Linux and macOS 14 or later. On Linux it reads
+`/proc`; on macOS it asks the kernel through `sysctl` and libproc, which
+needs no setup. If the command runs in a sandbox that cannot see other
+processes (a Linux pid namespace, or a sandboxed macOS app), the clerk cannot
+see the agent's process either: run it outside the sandbox.
+
+**A board shows up as `cu.` and `tty.` on macOS.** macOS creates two device
+files for each serial port: `/dev/cu.usbserial-…` (use this one) and
+`/dev/tty.usbserial-…` (it waits for a carrier signal). The clerk treats the
+pair as one device: registering `/dev/tty.X` after `/dev/cu.X` is refused as
+a duplicate. Register the `cu.` path. A program that has the `tty.` path
+open, such as `screen /dev/tty.X`, still counts as using the unit, so the
+"nobody has it open" check turns unhealthy.
 
 **`not_yours` (4).** The lease or request belongs to another holder, and the
 command is not an admin tool. `clerk leases --mine` shows yours. To end

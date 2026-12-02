@@ -11,7 +11,7 @@ which health checks apply. `clerk types` lists them.
 
 | Type | A unit is | Settings |
 |------|-----------|----------|
-| `device` | something reached by a filesystem path | `path` (prefer `/dev/serial/by-id/…`) |
+| `device` | something reached by a filesystem path | `path` (prefer `/dev/serial/by-id/…` on Linux, `/dev/cu.usbserial-…` on macOS) |
 | `service` | a host and port | `host`, `port`, `mode` (`connect` to a running server, or `listen` for a port the holder binds), optional `scheme`, `service_id` |
 | `generic` | anything else | `identity_key` (a name for it; never a secret) |
 
@@ -72,7 +72,8 @@ them and `clerk approve <id>` moves the resource to user scope.
 
 Each type knows how to tell when two units are the same thing: for devices
 the canonical path, device number and USB identity (so `/dev/ttyACM0` and its
-`/dev/serial/by-id/…` link match; a USB adapter with no serial has no
+`/dev/serial/by-id/…` link match; on macOS `/dev/cu.X` and `/dev/tty.X` are
+one port, and the USB identity includes the interface number; a USB adapter with no serial has no
 identity of its own, so its by-id path is refused as `ambiguous_path` and it
 is registered by `/dev/serial/by-path/…`); for services the host and port; for
 generic units the key. Adding a duplicate in the same scope is refused and names the unit

@@ -104,7 +104,9 @@ and `http`, open connections to the unit they probe.)
 
 ## Install
 
-Linux only; it needs Rust 1.91 or later to build.
+Linux or macOS 14 or later; it needs Rust 1.91 or later, a C compiler and git
+to build. On macOS the compiler and git come with the Xcode command line
+tools (`xcode-select --install`).
 
 ```sh
 cargo build --release
@@ -158,9 +160,11 @@ For contributors: [STYLEGUIDE.md](STYLEGUIDE.md), [Testing](docs/testing.md)
 
 ## Status
 
-Early, and local by design: one machine, one OS user. Linux only: liveness
-tracking and the default device check read `/proc`. Used daily on a bench of
-ESP32 boards, but expect rough edges.
+Early, and local by design: one machine, one OS user. Linux and macOS 14 or
+later. Linux reads `/proc` and sysfs; macOS uses `sysctl` and libproc. The
+macOS port is tested in CI on a macOS runner and is pending a hands-on check
+with real boards. Used daily on a bench of ESP32 boards on Linux, but expect
+rough edges.
 
 ## Development
 
