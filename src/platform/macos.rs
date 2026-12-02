@@ -608,7 +608,7 @@ fn canonical_with(path: &Path, resolve: impl Fn(&Path) -> io::Result<PathBuf>) -
 /// resolved, or is itself when it does not exist.
 #[must_use]
 pub fn canonical_device_path(path: &Path) -> PathBuf {
-    canonical_with(path, fs::canonicalize)
+    canonical_with(path, |p: &Path| fs::canonicalize(p))
 }
 
 #[cfg(test)]
