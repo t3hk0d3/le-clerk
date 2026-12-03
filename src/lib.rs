@@ -20,6 +20,8 @@ pub mod error;
 pub mod health;
 pub mod inventory;
 pub mod model;
+#[doc(hidden)]
+pub mod platform;
 pub mod scheduler;
 pub mod scope;
 pub mod store;

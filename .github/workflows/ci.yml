@@ -1,0 +1,32 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install toolchain
+        run: |
+          rustup toolchain install stable --profile minimal -c clippy,rustfmt
+          rustup default stable
+      - name: Add the Intel macOS target
+        if: runner.os == 'macOS'
+        run: rustup target add x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+        if: ${{ !cancelled() }}
+      - name: Clippy for Intel macOS
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        run: cargo clippy --all-targets --target x86_64-apple-darwin -- -D warnings
+      - run: cargo test --no-fail-fast
+        if: ${{ !cancelled() }}

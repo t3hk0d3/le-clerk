@@ -214,7 +214,7 @@ pub fn inherited_env_var(key: &std::ffi::OsStr) -> bool {
 }
 
 /// The longest Unix socket path this platform takes, in bytes, without the
-/// terminating NUL (107 on Linux).
+/// terminating NUL (107 on Linux, 103 on macOS).
 #[must_use]
 pub fn socket_path_max() -> usize {
     // SAFETY: `sockaddr_un` is plain old data; all zeroes is a valid value.

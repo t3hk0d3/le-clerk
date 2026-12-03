@@ -115,6 +115,55 @@ Afterwards: exit the sessions, `$T7/clerk-user.sh daemon stop`,
 9. **Notes and history.** Release with `--note`; expect the next grant to
    carry the note and `clerk history` to list the lease.
 
+### macOS checklist
+
+Run on a Mac (macOS 14 or later) with a real USB serial board. The macOS
+port is tested in CI; none of this has been run by hand yet.
+
+M1. **Build and install.** `cargo build --release`, install `clerk` into
+    `~/.local/bin`, run `clerk --version`, then `clerk daemon status` (on a fresh
+    install it reports not running and starts nothing), then `clerk status`,
+    which starts the daemon on demand, then `clerk daemon status` again.
+    Expect it to report running, with no error.
+M2. **Register a board as `/dev/cu.X`.** Plug it in, find it with
+    `ls /dev/cu.*`, register it with
+    `clerk resource create macboards --type device --scope user --health not-open`
+    and `clerk unit add macboards board-a --path /dev/cu.X`. Then
+    `clerk status macboards` shows the unit free and healthy.
+M3. **Check the IOKit identity on real hardware.** The clerk reads the USB
+    identity through IOKit: `IOSerialBSDClient`, then its
+    `IOUSBHostInterface` parent (`bInterfaceNumber`), then the
+    `IOUSBHostDevice` above it (`idVendor`, `idProduct`,
+    `USB Serial Number`). Register the board, then run
+    `sqlite3 ~/.local/state/clerk/clerk.db "select id, identity from units"`
+    (the database is `$CLERK_HOME/state/clerk.db` when `CLERK_HOME` is set).
+    Use a board whose USB device reports a serial number (`ioreg -p IOUSB
+    -l -w0` shows `USB Serial Number` for it). Expect the board's
+    `identity` to have a USB object with vendor, product, serial and
+    interface, not null, matching `ioreg -p IOUSB -l -w0`. An adapter with
+    no serial number has no USB identity (`usb` is null): that is expected,
+    not a failure, but it does not check this item. A CDC-ACM board usually
+    reports interface `01` (the data interface) on macOS where Linux shows
+    `00`. That is expected: identity is per machine.
+M4. **`/dev/tty.X` is a duplicate.** Run
+    `clerk unit add macboards board-b --path /dev/tty.X`. Expect a duplicate
+    error naming `board-a`.
+M5. **An open `/dev/tty.X` makes the check unhealthy.** Run
+    `python3 -c 'import os,time; os.open("/dev/tty.X", os.O_RDWR|os.O_NONBLOCK); time.sleep(600)'`
+    in another terminal (non-blocking, so `open()` does not wait for
+    carrier as `screen` can). Expect `clerk status macboards/board-a` to show
+    the unit unhealthy, naming the `python3` process; stop it and expect the
+    unit healthy again.
+M6. **Two sessions queue.** Lease the unit from one Claude Code session; a
+    second session asks for it, queues, and is woken when the first
+    releases.
+M7. **A killed session frees the board.** `kill -9` the first session's
+    `claude` process; expect the board back (dirty, `holder_gone`) after
+    `reconnect_grace` (about a minute).
+M8. **A dual-port adapter is two units.** Plug in an adapter with two
+    serial ports; expect two `/dev/cu.…` paths that `clerk unit add` accepts as
+    two units, not duplicates of each other.
+
 ### Results
 
 Not yet run: items 1 to 7 and 3b. The last full run (2026-11-10, Claude Code

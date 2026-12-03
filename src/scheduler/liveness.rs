@@ -1,9 +1,9 @@
 //! Holder liveness: ending everything a holder that went away still has.
 //!
-//! A `CliProcess` holder is identified by pid, start time (field 22 of
-//! `/proc/<pid>/stat`) and boot id, so neither a pid the kernel reused for
-//! another process nor a (pid, start tick) pair that came up again after a
-//! reboot keeps a dead holder's leases alive. [`probe_all`] checks every such
+//! A `CliProcess` holder is identified by pid, start time (as
+//! [`crate::platform::process`] reports it) and boot id, so neither a pid
+//! the kernel reused for another process nor a (pid, start time) pair that
+//! came up again after a reboot keeps a dead holder's leases alive. [`probe_all`] checks every such
 //! holder that has a live lease or a queued request; the engine calls it
 //! periodically. `AgentSession` holders end through their liveness streams
 //! and the reconnect grace instead ([`crate::scheduler::session`], which
@@ -11,86 +11,42 @@
 //! expiry.
 
 use std::collections::HashSet;
-use std::fs;
-use std::sync::OnceLock;
 
 use serde_json::json;
 
 use crate::model::{EndCause, HolderRef, Host, LeaseId, LeaseState, RequestId};
+use crate::platform;
 use crate::scheduler::dispatch::QueueSnapshot;
 use crate::scheduler::{Scheduler, SchedulerError, clerk_actor};
 use crate::store::notices::NoticeKind;
 use crate::store::{Tx, audit, leases};
 
-/// The process state (field 3) and start time (field 22, clock ticks since
-/// boot) from the text of a `/proc/<pid>/stat` file. The command name
-/// (field 2) is in parentheses and may itself contain spaces and `)`, so
-/// the fields are read after the last `)`.
-fn parse_stat(stat: &str) -> Option<(char, u64)> {
-    let rest = &stat[stat.rfind(')')? + 1..];
-    let mut fields = rest.split_whitespace();
-    let state = fields.next()?.chars().next()?;
-    // Fields 4 to 21 lie between the state and the start time.
-    let start_time = fields.nth(18)?.parse().ok()?;
-    Some((state, start_time))
-}
-
-/// The state and start time of process `pid`, or `None` when it has no
-/// readable `/proc` entry.
-fn read_stat(pid: u32) -> Option<(char, u64)> {
-    parse_stat(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
-}
-
-/// The start time in the text of a `/proc/<pid>/stat` file, or `None` when
-/// it cannot be parsed.
-fn start_from_stat(stat: &str) -> Option<u64> {
-    parse_stat(stat).map(|(_, start)| start)
-}
-
-/// The start time of process `pid` (field 22 of `/proc/<pid>/stat`), or
-/// `None` when there is no such process.
+/// The start time of process `pid`, or `None` when there is no such
+/// process.
 #[must_use]
 pub fn start_time(pid: u32) -> Option<u64> {
-    read_stat(pid).map(|(_, start)| start)
+    platform::process(pid).map(|p| p.start_time)
 }
 
-/// `PF_KTHREAD` in the flags of `/proc/<pid>/stat`.
-const PF_KTHREAD: u64 = 0x0020_0000;
-
-/// Whether the text of a `/proc/<pid>/stat` file is a kernel thread's
-/// (`PF_KTHREAD` in its flags, field 9); `None` when it cannot be parsed.
-fn kernel_thread_from_stat(stat: &str) -> Option<bool> {
-    let rest = &stat[stat.rfind(')')? + 1..];
-    // Fields 3 (state) to 8 lie before the flags.
-    let flags: u64 = rest.split_whitespace().nth(6)?.parse().ok()?;
-    Some(flags & PF_KTHREAD != 0)
-}
-
-/// Whether process `pid` is a kernel thread; false when its stat cannot
-/// be read.
+/// Whether process `pid` is a kernel thread; false when it cannot be read.
 #[must_use]
 pub fn is_kernel_thread(pid: u32) -> bool {
-    fs::read_to_string(format!("/proc/{pid}/stat"))
-        .ok()
-        .and_then(|s| kernel_thread_from_stat(&s))
-        .unwrap_or(false)
+    platform::process(pid).is_some_and(|p| p.kernel_thread)
 }
 
-/// The command name of process `pid` (`/proc/<pid>/comm`), or `None` when
-/// it cannot be read.
+/// The command name of process `pid`, or `None` when it cannot be read.
 #[must_use]
 pub fn command_name(pid: u32) -> Option<String> {
-    let comm = fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
-    Some(comm.trim().to_owned())
+    platform::process(pid).map(|p| p.command)
 }
 
 /// The start time of the current process, used to build a CLI's
-/// [`HolderRef::CliProcess`]. `None` when `/proc/self/stat` cannot be read
-/// or parsed: the caller must not build a `CliProcess` holder then, since
-/// any start time it made up would get its leases ended by the next probe.
+/// [`HolderRef::CliProcess`]. `None` when it cannot be read: the caller
+/// must not build a `CliProcess` holder then, since any start time it made
+/// up would get its leases ended by the next probe.
 #[must_use]
 pub fn self_start_time() -> Option<u64> {
-    start_from_stat(&fs::read_to_string("/proc/self/stat").ok()?)
+    platform::self_start_time()
 }
 
 /// True when process `pid` exists, is not a zombie, and started at
@@ -98,24 +54,13 @@ pub fn self_start_time() -> Option<u64> {
 /// reused), means dead.
 #[must_use]
 pub fn process_alive(pid: u32, start_time: u64) -> bool {
-    match read_stat(pid) {
-        // A zombie (or a dying task) has exited; only its entry is left.
-        Some((state, start)) => !matches!(state, 'Z' | 'X' | 'x') && start == start_time,
-        None => false,
-    }
+    platform::process(pid).is_some_and(|p| !p.zombie && p.start_time == start_time)
 }
 
-/// This boot's id (`/proc/sys/kernel/random/boot_id`); `None` when it cannot
-/// be read.
+/// This boot's id; `None` when it cannot be read.
 #[must_use]
 pub fn boot_id() -> Option<String> {
-    static BOOT_ID: OnceLock<Option<String>> = OnceLock::new();
-    BOOT_ID
-        .get_or_init(|| {
-            let text = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
-            Some(text.trim().to_owned()).filter(|id| !id.is_empty())
-        })
-        .clone()
+    platform::boot_id()
 }
 
 /// False only when `recorded` is a boot other than this one. A missing boot
@@ -283,58 +228,86 @@ impl Scheduler {
 
 #[cfg(test)]
 mod tests {
+    use std::process::{Child, Command};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
     use super::*;
 
-    /// A stat line with fields 3..=22 numbered by position, so field 22
-    /// reads 22.
-    fn stat_with_comm(comm: &str) -> String {
-        let tail: Vec<String> = (4..=52).map(|n| n.to_string()).collect();
-        format!("1234 ({comm}) S {}", tail.join(" "))
+    /// Polls `f` until it gives `Some`, for up to five seconds.
+    fn eventually<T>(mut f: impl FnMut() -> Option<T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(v) = f() {
+                return v;
+            }
+            assert!(Instant::now() < deadline, "condition never held");
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
-    #[test]
-    fn reads_state_and_start_time() {
-        assert_eq!(parse_stat(&stat_with_comm("sleep")), Some(('S', 22)));
+    /// A child, killed and reaped when dropped.
+    struct Kid(Child);
+
+    impl Drop for Kid {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
     }
 
-    #[test]
-    fn comm_with_spaces_and_parens_is_skipped_whole() {
-        assert_eq!(parse_stat(&stat_with_comm("a) (b c) 7")), Some(('S', 22)));
-    }
+    mod process_alive {
+        use super::*;
 
-    #[test]
-    fn start_time_of_an_unparsable_stat_is_none() {
-        assert_eq!(start_from_stat(""), None);
-        assert_eq!(start_from_stat("1234 (sleep) S 1 2 3"), None);
-        assert_eq!(start_from_stat("1234 (sleep) S x"), None);
-        assert_eq!(start_from_stat(&stat_with_comm("sleep")), Some(22));
-    }
+        mod on_a_live_process_with_its_start_time {
+            use super::*;
 
-    /// A stat line whose flags (field 9) are `flags`.
-    fn stat_with_flags(flags: u32) -> String {
-        format!("1234 (kworker/0:1) I 2 0 0 0 -1 {flags} 0 0 0 0 0 0 0 0 20 0 1 0 22 0 0")
-    }
+            #[test]
+            fn is_true() {
+                let kid = Kid(Command::new("sleep").arg("30").spawn().unwrap());
+                let pid = kid.0.id();
+                assert!(process_alive(pid, start_time(pid).unwrap()));
+            }
+        }
 
-    #[test]
-    fn a_kernel_threads_stat_says_so() {
-        assert_eq!(
-            kernel_thread_from_stat(&stat_with_flags(0x0020_8040)),
-            Some(true)
-        );
-    }
+        mod on_a_reused_pid {
+            use super::*;
 
-    #[test]
-    fn a_user_process_stat_is_no_kernel_thread() {
-        assert_eq!(
-            kernel_thread_from_stat(&stat_with_flags(0x0040_0100)),
-            Some(false)
-        );
-        assert_eq!(kernel_thread_from_stat("garbage"), None);
-    }
+            /// The pid now names a process that started at another time
+            /// than the one recorded.
+            #[test]
+            fn is_false() {
+                let kid = Kid(Command::new("sleep").arg("30").spawn().unwrap());
+                let pid = kid.0.id();
+                let recorded = start_time(pid).unwrap() + 1;
+                assert!(!process_alive(pid, recorded));
+            }
+        }
 
-    #[test]
-    fn truncated_stat_is_unreadable() {
-        assert_eq!(parse_stat("1234 (sleep) S 1 2 3"), None);
-        assert_eq!(parse_stat("garbage"), None);
+        mod on_a_zombie {
+            use super::*;
+
+            #[test]
+            fn is_false() {
+                let kid = Kid(Command::new("true").spawn().unwrap());
+                let pid = kid.0.id();
+                // Not waited for: once it exits it stays a zombie until reaped.
+                let zombie = eventually(|| platform::process(pid).filter(|p| p.zombie));
+                assert!(!process_alive(pid, zombie.start_time));
+            }
+        }
+
+        mod on_a_reaped_pid {
+            use super::*;
+
+            #[test]
+            fn is_false() {
+                let mut child = Command::new("true").spawn().unwrap();
+                let pid = child.id();
+                let recorded = start_time(pid).unwrap();
+                child.wait().unwrap();
+                assert!(!process_alive(pid, recorded));
+            }
+        }
     }
 }

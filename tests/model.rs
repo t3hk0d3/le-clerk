@@ -102,6 +102,46 @@ mod priority {
 mod config {
     use super::*;
 
+    mod socket_path {
+        use leclerk::config::{SocketPathTooLong, check_socket_path, socket_path_max};
+        use std::path::PathBuf;
+
+        /// An absolute path exactly `len` bytes long.
+        fn path_of(len: usize) -> PathBuf {
+            PathBuf::from(format!("/{}", "s".repeat(len - 1)))
+        }
+
+        mod on_a_path_at_the_limit {
+            use super::*;
+
+            #[test]
+            fn accepts_it() {
+                assert_eq!(check_socket_path(&path_of(socket_path_max())), Ok(()));
+            }
+        }
+
+        mod on_a_path_over_the_limit {
+            use super::*;
+
+            #[test]
+            fn refuses_with_the_limit_in_the_message() {
+                let max = socket_path_max();
+                let path = path_of(max + 1);
+                let err: SocketPathTooLong = check_socket_path(&path).unwrap_err();
+                assert_eq!((err.len, err.max), (max + 1, max));
+                let message = err.to_string();
+                assert!(
+                    message.contains(&format!(
+                        "{} bytes long, over the {max}-byte limit",
+                        max + 1
+                    )),
+                    "{message}"
+                );
+                assert!(message.contains(&path.display().to_string()), "{message}");
+            }
+        }
+    }
+
     mod defaults {
         use super::*;
         use leclerk::config as c;

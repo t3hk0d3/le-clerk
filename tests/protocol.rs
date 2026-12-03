@@ -26,6 +26,7 @@ use leclerk::model::{
     Caller, HealthSpec, HolderRef, Host, LeaseId, NoticeId, Priority, RequestId, ResourceId,
     ResourceType, Scope, UnitId, UnitSettings, UnitSettingsInput,
 };
+use leclerk::platform;
 use leclerk::scheduler::session::Sessions;
 use leclerk::scheduler::{
     AcquireOutcome, AcquireRequest, HealthProbe, Scheduler, Target, liveness,
@@ -1102,10 +1103,7 @@ fn self_host_on(boot: Option<&str>) -> Host {
 }
 
 fn this_boot() -> String {
-    fs::read_to_string("/proc/sys/kernel/random/boot_id")
-        .unwrap()
-        .trim()
-        .to_owned()
+    platform::boot_id().unwrap()
 }
 
 /// What a probe finds of a lease this process holds, recorded on `boot`.

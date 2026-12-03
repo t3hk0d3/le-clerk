@@ -1517,6 +1517,8 @@ mod admin_ops {
                 let lease = granted(&h, &user("a")).await;
                 // 600 s lease: warning lead is 120 s.
                 clock.set(T0 + 500_000);
+                // A read makes the engine process the deadline the clock passed.
+                ok(&h, "status", &user("a"), json!({})).await;
                 assert_eq!(
                     kinds(&notices(&h, &holder("a")).await),
                     vec![NoticeKind::ExpiryWarning]
@@ -1530,6 +1532,7 @@ mod admin_ops {
                 .await;
                 assert_eq!(edited["ends_at"], T0 + 1_200_000);
                 clock.set(T0 + 1_150_000);
+                ok(&h, "status", &user("a"), json!({})).await;
                 assert_eq!(
                     kinds(&notices(&h, &holder("a")).await),
                     vec![NoticeKind::ExpiryWarning]

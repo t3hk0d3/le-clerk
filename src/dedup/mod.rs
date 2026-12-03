@@ -1,25 +1,25 @@
 //! Identity extraction and matching.
 //!
 //! Extraction is infallible and pure apart from reading the filesystem and an
-//! injectable sysfs tree; matching is a pure comparison of two [`Identity`]
+//! injectable [`UsbSource`]; matching is a pure comparison of two [`Identity`]
 //! values. The store is not involved.
 
 mod device;
 mod generic;
 mod service;
 
-use std::path::Path;
-
 use serde::{Deserialize, Serialize};
 
 use crate::model::UnitSettings;
+use crate::platform::UsbSource;
 
-pub use device::{DeviceIdentity, NodeKind, UsbId, is_usb_without_serial};
+pub use crate::platform::{NodeKind, UsbId};
+pub use device::{DeviceIdentity, is_usb_without_serial};
 pub use generic::GenericIdentity;
 pub use service::{HostClass, ServiceIdentity};
 
-/// Default sysfs mount point.
-pub const DEFAULT_SYSFS: &str = "/sys";
+#[cfg(target_os = "linux")]
+pub use crate::platform::DEFAULT_SYSFS;
 
 /// The comparable identity of a unit, stored in `units.identity`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,14 +62,14 @@ pub enum Match {
 }
 
 impl Identity {
-    /// Extracts the identity of `settings`, reading USB data below
-    /// `sysfs_root` (normally [`DEFAULT_SYSFS`]). Never fails: whatever cannot
-    /// be determined is left empty.
+    /// Extracts the identity of `settings`, reading USB data from `usb`
+    /// (normally [`UsbSource::system`]). Never fails: whatever cannot be
+    /// determined is left empty.
     #[must_use]
-    pub fn from_settings(settings: &UnitSettings, sysfs_root: &Path) -> Identity {
+    pub fn from_settings(settings: &UnitSettings, usb: &UsbSource) -> Identity {
         match settings {
             UnitSettings::Device { path } => {
-                Identity::Device(DeviceIdentity::from_settings(path, sysfs_root))
+                Identity::Device(DeviceIdentity::from_settings(path, usb))
             }
             UnitSettings::Service {
                 mode,

@@ -9,14 +9,27 @@ use leclerk::dedup::{
     DeviceIdentity, GenericIdentity, HostClass, Identity, Match, NodeKind, Signal, matches,
 };
 use leclerk::model::{ServiceMode, UnitSettings};
+use leclerk::platform::UsbSource;
 use tempfile::TempDir;
 
 fn nosys() -> PathBuf {
     PathBuf::from("/nonexistent-sysfs")
 }
 
+/// The USB source reading the sysfs tree at `sys`.
+#[cfg(target_os = "linux")]
+fn usb(sys: &Path) -> UsbSource {
+    UsbSource::sysfs(sys)
+}
+
+/// The system's USB source: macOS has no sysfs tree to stand in.
+#[cfg(target_os = "macos")]
+fn usb(_sys: &Path) -> UsbSource {
+    UsbSource::system()
+}
+
 fn dev(path: &Path, sys: &Path) -> Identity {
-    Identity::from_settings(&UnitSettings::Device { path: path.into() }, sys)
+    Identity::from_settings(&UnitSettings::Device { path: path.into() }, &usb(sys))
 }
 
 fn svc(host: &str, port: u16, service_id: Option<&str>) -> Identity {
@@ -28,7 +41,7 @@ fn svc(host: &str, port: u16, service_id: Option<&str>) -> Identity {
             port,
             service_id: service_id.map(Into::into),
         },
-        &nosys(),
+        &usb(&nosys()),
     )
 }
 
@@ -37,7 +50,7 @@ fn generic(key: &str) -> Identity {
         &UnitSettings::Generic {
             identity_key: key.into(),
         },
-        &nosys(),
+        &usb(&nosys()),
     )
 }
 
@@ -48,6 +61,7 @@ fn device(i: &Identity) -> &DeviceIdentity {
     }
 }
 
+#[cfg(target_os = "linux")]
 /// Writes `files` (relative path, content) under `root`, creating parents.
 fn put(root: &Path, files: &[(&str, &str)]) {
     for (rel, content) in files {
@@ -57,6 +71,7 @@ fn put(root: &Path, files: &[(&str, &str)]) {
     }
 }
 
+#[cfg(target_os = "linux")]
 /// Makes `<root>/dev/<kind>/<mm>` a symlink to the directory `<root>/<rel>`.
 fn link(root: &Path, kind: &str, mm: &str, rel: &str) {
     let dir = root.join(rel);
@@ -65,6 +80,7 @@ fn link(root: &Path, kind: &str, mm: &str, rel: &str) {
     symlink(&dir, root.join("dev").join(kind).join(mm)).unwrap();
 }
 
+#[cfg(target_os = "linux")]
 /// Fake sysfs where char devices 1:3 (/dev/null) and 1:5 (/dev/zero) both sit
 /// on interface 00 of one USB device with the given serial.
 fn fake_sysfs(serial: Option<&str>) -> TempDir {
@@ -124,6 +140,7 @@ mod device_identity_from_settings {
     mod on_a_char_device_with_sysfs_usb_ancestry {
         use super::*;
 
+        #[cfg(target_os = "linux")]
         #[test]
         fn captures_rdev_and_usb_triple() {
             let sys = fake_sysfs(Some("ABC123"));
@@ -138,6 +155,7 @@ mod device_identity_from_settings {
             assert_eq!(usb.interface.as_deref(), Some("00"));
         }
 
+        #[cfg(target_os = "linux")]
         #[test]
         fn without_a_serial_file_usb_is_none() {
             let sys = fake_sysfs(None);
@@ -333,6 +351,19 @@ mod generic_identity {
 mod dedup_matches {
     use super::*;
 
+    #[cfg(target_os = "macos")]
+    mod on_a_cu_and_tty_pair {
+        use super::*;
+
+        #[test]
+        fn hits_canonical_path() {
+            let cu = dev(Path::new("/dev/cu.usbserial-NOPE1"), &nosys());
+            let tty = dev(Path::new("/dev/tty.usbserial-NOPE1"), &nosys());
+            assert_eq!(device(&tty).canonical_path, device(&cu).canonical_path);
+            assert_eq!(matches(&cu, &tty), Match::Hit(Signal::CanonicalPath));
+        }
+    }
+
     mod on_canonical_path_equal {
         use super::*;
 
@@ -384,6 +415,7 @@ mod dedup_matches {
         }
     }
 
+    #[cfg(target_os = "linux")]
     mod on_device_renumbered_with_same_usb_serial {
         use super::*;
 
@@ -424,6 +456,7 @@ mod dedup_matches {
         }
     }
 
+    #[cfg(target_os = "linux")]
     mod on_round_trip {
         use super::*;
 
@@ -446,6 +479,7 @@ mod dedup_matches {
 mod usb_lookup_fix_round_1 {
     use super::*;
 
+    #[cfg(target_os = "linux")]
     mod on_a_serial_less_device_below_a_serial_bearing_hub {
         use super::*;
 
@@ -482,6 +516,7 @@ mod usb_lookup_fix_round_1 {
         }
     }
 
+    #[cfg(target_os = "linux")]
     mod on_a_multi_port_adapter {
         use super::*;
 
@@ -531,6 +566,7 @@ mod usb_lookup_fix_round_1 {
         }
     }
 
+    #[cfg(target_os = "linux")]
     mod on_block_devices {
         use super::*;
 

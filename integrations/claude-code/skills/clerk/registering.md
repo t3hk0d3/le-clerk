@@ -18,6 +18,10 @@ configs, asking the user) is your job: the clerk has no scan command.
      one link. Register those by `/dev/serial/by-path/...`, which names the
      hub port. `clerk unit add` refuses such a by-id path with
      `ambiguous_path` and names the by-path link of the same node.
+     On macOS there is no `/dev/serial`: list `ls /dev/cu.*` and register the
+     `/dev/cu.*` node, never `/dev/tty.*` (the same board; the clerk refuses it
+     as a duplicate). The names stay the same for a given USB port, and there
+     is no `ambiguous_path` refusal.
    - `service`: a host and port; `--listen` for a port the holder will bind,
      otherwise it connects to a running server.
    - `generic`: anything else, named by an identity key (tokens, accounts,
