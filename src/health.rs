@@ -606,6 +606,15 @@ struct TwinTarget {
 impl Targets {
     /// The targets of `path`, whose metadata is `meta`, plus its twin's.
     fn of(path: &Path, meta: &fs::Metadata) -> Self {
+        Self::of_with(path, meta, |p: &Path| fs::canonicalize(p))
+    }
+
+    /// [`Targets::of`] with the symlink resolver given.
+    fn of_with(
+        path: &Path,
+        meta: &fs::Metadata,
+        _resolve: impl Fn(&Path) -> io::Result<PathBuf>,
+    ) -> Self {
         let twin = platform::twin(path).map(|twin_path| {
             let twin_meta = fs::metadata(&twin_path).ok();
             TwinTarget {
@@ -928,6 +937,23 @@ mod tests {
                 ..open_file(9, 9, Some(5))
             };
             assert!(!holds(&file, &with_twin("/dev/tty.usbserial-1")));
+        }
+
+        /// A link to `/dev/tty.<rest>` is held through `/dev/cu.<rest>`,
+        /// the twin of the node it resolves to.
+        #[test]
+        fn a_link_takes_the_twin_of_the_node_it_resolves_to() {
+            let meta = fs::metadata(".").unwrap();
+            let t = Targets::of_with(Path::new("/tmp/board"), &meta, |_: &Path| {
+                Ok(PathBuf::from("/dev/tty.usbserial-test"))
+            });
+            let twin = t.twin.as_ref().map(|twin| twin.path.as_path());
+            assert_eq!(twin, Some(Path::new("/dev/cu.usbserial-test")));
+            let file = OpenFile {
+                path: Some(PathBuf::from("/dev/cu.usbserial-test")),
+                ..open_file(9, 9, None)
+            };
+            assert!(holds(&file, &t));
         }
 
         #[test]

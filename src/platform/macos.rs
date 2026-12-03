@@ -637,6 +637,23 @@ mod tests {
         );
     }
 
+    /// `/dev/tty.alias` links to `/dev/tty.usbmodem1` and `/dev/cu.alias`
+    /// does not exist: the link is followed, not the missing `cu` name.
+    #[test]
+    fn a_tty_link_whose_cu_name_is_missing_follows_the_link() {
+        let resolve = |p: &Path| {
+            if p == Path::new("/dev/tty.alias") {
+                Ok(PathBuf::from("/dev/tty.usbmodem1"))
+            } else {
+                Err(io::Error::from(io::ErrorKind::NotFound))
+            }
+        };
+        assert_eq!(
+            canonical_with(Path::new("/dev/tty.alias"), resolve),
+            PathBuf::from("/dev/cu.usbmodem1")
+        );
+    }
+
     #[test]
     fn an_unresolvable_tty_path_maps_by_name() {
         let resolve = |_: &Path| Err(io::Error::from(io::ErrorKind::NotFound));
@@ -646,6 +663,8 @@ mod tests {
         );
     }
 
+    /// The kernel's `apple[]` strings follow the environment with no
+    /// reliable boundary, so they are kept with it.
     #[test]
     fn procargs_splits_arguments_from_the_environment() {
         let a = area(
@@ -658,8 +677,28 @@ mod tests {
             parse_procargs(&a),
             Some(ProcArgs {
                 args: vec![b"sleep".as_slice(), b"30"],
-                env: vec![b"A=1".as_slice(), b"B=2"],
+                env: vec![b"A=1".as_slice(), b"B=2", b"ptr_munge="],
             })
+        );
+    }
+
+    /// `execve` accepts an empty environment string; entries after it
+    /// still count.
+    #[test]
+    fn procargs_keeps_entries_after_an_empty_one() {
+        let a = area(1, "/x", 0, &["x", "A=1", "", "CLAUDE_CODE_SESSION_ID=s-1"]);
+        assert_eq!(
+            parse_procargs(&a).unwrap().env,
+            vec![b"A=1".as_slice(), b"CLAUDE_CODE_SESSION_ID=s-1"]
+        );
+    }
+
+    #[test]
+    fn procargs_environment_skips_strings_without_an_equals_sign() {
+        let a = area(1, "/x", 0, &["x", "A=1", "junk", "B=2"]);
+        assert_eq!(
+            parse_procargs(&a).unwrap().env,
+            vec![b"A=1".as_slice(), b"B=2"]
         );
     }
 
