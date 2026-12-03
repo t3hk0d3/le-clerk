@@ -84,7 +84,8 @@ struct IoObject(IoObjectT);
 impl IoObject {
     /// Takes ownership of `raw`; `None` for the null object.
     fn new(raw: IoObjectT) -> Option<Self> {
-        (raw != 0).then_some(Self(raw))
+        // Lazily: a guard built for null would release null when dropped.
+        (raw != 0).then(|| Self(raw))
     }
 }
 
@@ -103,7 +104,8 @@ struct CfObject(CfTypeRef);
 impl CfObject {
     /// Takes ownership of `raw`; `None` for null.
     fn new(raw: CfTypeRef) -> Option<Self> {
-        (!raw.is_null()).then_some(Self(raw))
+        // Lazily: a guard built for null would release null when dropped.
+        (!raw.is_null()).then(|| Self(raw))
     }
 
     /// A `CFString` holding `s`.
