@@ -361,10 +361,21 @@ struct ProcArgs<'a> {
 
 /// Parses a `KERN_PROCARGS2` area: `argc` (a native-endian `i32`), the
 /// executable path and its NUL padding, `argc` NUL-terminated arguments,
-/// then NUL-terminated `KEY=value` entries up to an empty string or the
-/// end. `None` when the area is too short to hold `argc` or `argc` is
-/// negative. An area that ends before `argc` arguments gives the ones it
-/// holds (the last kept as read, even without its NUL) and no environment.
+/// then NUL-terminated strings to the end. The environment is every
+/// non-empty string after the arguments that holds a `=`. `None` when the
+/// area is too short to hold `argc` or `argc` is negative. An area that
+/// ends before `argc` arguments gives the ones it holds (the last kept as
+/// read, even without its NUL) and no environment.
+///
+/// XNU (`exec_extract_strings`, `exec_add_apple_strings`) lays out the
+/// environment, NUL padding to pointer alignment (possibly none), then
+/// the `apple[]` strings (`pfz=`, `stack_guard=`, `ptr_munge=`, ...), and
+/// the area does not say where the environment ends. An empty string is
+/// no boundary: `execve` accepts empty environment entries, and the
+/// padding may be absent. So the `apple[]` strings are kept with the
+/// environment. They come after it, so a first-match lookup sees the
+/// process's own value first, and their lowercase keys are not variables
+/// the clerk reads.
 fn parse_procargs(area: &[u8]) -> Option<ProcArgs<'_>> {
     let (argc, rest) = area.split_first_chunk::<4>()?;
     let argc = usize::try_from(i32::from_ne_bytes(*argc)).ok()?;
@@ -380,7 +391,9 @@ fn parse_procargs(area: &[u8]) -> Option<ProcArgs<'_>> {
         .into_iter()
         .flatten();
     let arguments = strings.by_ref().take(argc).collect();
-    let env = strings.take_while(|s| !s.is_empty()).collect();
+    let env = strings
+        .filter(|s| !s.is_empty() && s.contains(&b'='))
+        .collect();
     Some(ProcArgs {
         args: arguments,
         env,
@@ -388,8 +401,9 @@ fn parse_procargs(area: &[u8]) -> Option<ProcArgs<'_>> {
 }
 
 /// The environment of process `pid`, NUL-separated `KEY=value` entries
-/// (each ending with a NUL); `None` when it cannot be read (another user's
-/// process, one gone).
+/// (each ending with a NUL) followed by the kernel's `apple[]` strings,
+/// which cannot be told apart from it (see `parse_procargs`); `None` when
+/// it cannot be read (another user's process, one gone).
 #[must_use]
 pub fn environ(pid: u32) -> Option<Vec<u8>> {
     let area = procargs(pid)?;
