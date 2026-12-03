@@ -597,15 +597,15 @@ fn as_cu(path: &Path) -> PathBuf {
 /// [`canonical_device_path`] with the symlink resolver given, so a link to
 /// a `tty.` node can be tested without a device.
 fn canonical_with(path: &Path, resolve: impl Fn(&Path) -> io::Result<PathBuf>) -> PathBuf {
-    let path = as_cu(path);
-    // A link may point at a `tty.` node: map what it resolves to as well.
-    resolve(&path).map_or(path, |real| as_cu(&real))
+    // Follow the path as given first: `/dev/tty.alias` may link to a node
+    // while `/dev/cu.alias` does not exist. Only a path that cannot be
+    // resolved is mapped by name.
+    as_cu(&resolve(path).unwrap_or_else(|_| path.to_path_buf()))
 }
 
-/// The path duplicate detection compares: `/dev/tty.<rest>` becomes
-/// `/dev/cu.<rest>` by name, even when the node does not exist, and so does
-/// the `/dev/tty.<rest>` a symlink resolves to; any other path has symlinks
-/// resolved, or is itself when it does not exist.
+/// The path duplicate detection compares: `path` with symlinks resolved,
+/// or itself when it cannot be resolved, and then `/dev/tty.<rest>` as
+/// `/dev/cu.<rest>` by name, even when that node does not exist.
 #[must_use]
 pub fn canonical_device_path(path: &Path) -> PathBuf {
     canonical_with(path, |p: &Path| fs::canonicalize(p))

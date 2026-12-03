@@ -609,13 +609,16 @@ impl Targets {
         Self::of_with(path, meta, |p: &Path| fs::canonicalize(p))
     }
 
-    /// [`Targets::of`] with the symlink resolver given.
+    /// [`Targets::of`] with the symlink resolver given. `meta` follows a
+    /// link, so the twin is that of the node `path` resolves to (`path`
+    /// itself when it cannot be resolved).
     fn of_with(
         path: &Path,
         meta: &fs::Metadata,
-        _resolve: impl Fn(&Path) -> io::Result<PathBuf>,
+        resolve: impl Fn(&Path) -> io::Result<PathBuf>,
     ) -> Self {
-        let twin = platform::twin(path).map(|twin_path| {
+        let resolved = resolve(path).unwrap_or_else(|_| path.to_path_buf());
+        let twin = platform::twin(&resolved).map(|twin_path| {
             let twin_meta = fs::metadata(&twin_path).ok();
             TwinTarget {
                 file: twin_meta.as_ref().map(|m| (m.dev(), m.ino())),
