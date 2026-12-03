@@ -137,8 +137,12 @@ M3. **Check the IOKit identity on real hardware.** The clerk reads the USB
     `USB Serial Number`). Register the board, then run
     `sqlite3 ~/.local/state/clerk/clerk.db "select id, identity from units"`
     (the database is `$CLERK_HOME/state/clerk.db` when `CLERK_HOME` is set).
-    Expect the board's `identity` to be a USB object with vendor, product,
-    serial and interface, not null, matching `ioreg -p IOUSB -l -w0`. A CDC-ACM board usually
+    Use a board whose USB device reports a serial number (`ioreg -p IOUSB
+    -l -w0` shows `USB Serial Number` for it). Expect the board's
+    `identity` to have a USB object with vendor, product, serial and
+    interface, not null, matching `ioreg -p IOUSB -l -w0`. An adapter with
+    no serial number has no USB identity (`usb` is null): that is expected,
+    not a failure, but it does not check this item. A CDC-ACM board usually
     reports interface `01` (the data interface) on macOS where Linux shows
     `00`. That is expected: identity is per machine.
 M4. **`/dev/tty.X` is a duplicate.** Run
