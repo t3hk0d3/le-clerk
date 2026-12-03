@@ -566,10 +566,10 @@ pub fn openers(path: &Path, ctx: &HealthContext) -> io::Result<Vec<Opener>> {
             continue;
         }
         // Other users' open files are unreadable: skip silently.
-        let Some(files) = platform::open_files(pid) else {
+        let Some(mut files) = platform::open_files(pid) else {
             continue;
         };
-        if files.iter().any(|file| holds(file, &targets)) {
+        if files.any(|file| holds(&file, &targets)) {
             found.push(Opener {
                 pid,
                 command: liveness::command_name(pid).unwrap_or_default(),

@@ -256,8 +256,8 @@ mod open_files {
         (meta.dev(), meta.ino())
     }
 
-    fn has(files: &[OpenFile], (dev, ino): (u64, u64)) -> bool {
-        files.iter().any(|f| f.dev == dev && f.ino == ino)
+    fn has(files: &mut impl Iterator<Item = OpenFile>, (dev, ino): (u64, u64)) -> bool {
+        files.any(|f| f.dev == dev && f.ino == ino)
     }
 
     mod on_a_child_holding_a_file_open {
@@ -275,7 +275,7 @@ mod open_files {
             );
             let target = key(&held);
             assert!(eventually(
-                || platform::open_files(kid.pid()).is_some_and(|files| has(&files, target))
+                || platform::open_files(kid.pid()).is_some_and(|mut files| has(&mut files, target))
             ));
         }
     }
@@ -288,7 +288,20 @@ mod open_files {
             let mut child = Command::new("true").spawn().unwrap();
             let pid = child.id();
             child.wait().unwrap();
-            assert_eq!(platform::open_files(pid), None);
+            assert!(platform::open_files(pid).is_none());
+        }
+    }
+
+    /// Linux has no twins to match by path, so it reads no fd paths.
+    #[cfg(target_os = "linux")]
+    mod on_linux {
+        use super::*;
+
+        #[test]
+        fn entries_carry_no_path() {
+            let files: Vec<OpenFile> = platform::open_files(this_pid()).unwrap().collect();
+            assert_ne!(files.len(), 0);
+            assert!(files.iter().all(|f| f.path.is_none()));
         }
     }
 }

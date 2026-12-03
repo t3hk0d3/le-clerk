@@ -52,7 +52,8 @@ pub struct OpenFile {
     pub ino: u64,
     /// The device number, for character and block devices only.
     pub rdev: Option<u64>,
-    /// Its path, when the OS reports one.
+    /// Its path, when the OS reports one (macOS does; Linux has no twins
+    /// to match by path, so it reads none).
     pub path: Option<PathBuf>,
 }
 

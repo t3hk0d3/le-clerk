@@ -145,26 +145,24 @@ pub fn pids() -> io::Result<Vec<u32>> {
         .collect())
 }
 
-/// The files process `pid` holds open (`/proc/<pid>/fd/*`); `None` when its
-/// fd directory cannot be read (another user's process, one gone). An fd
-/// whose file cannot be stat'ed is left out.
+/// The files process `pid` holds open (`/proc/<pid>/fd/*`), read as the
+/// iterator advances so a caller can stop at the first match; `None` when
+/// its fd directory cannot be read (another user's process, one gone). An
+/// fd whose file cannot be stat'ed is left out. Paths are not read: Linux
+/// has no twins to match by path.
 #[must_use]
-pub fn open_files(pid: u32) -> Option<Vec<OpenFile>> {
+pub fn open_files(pid: u32) -> Option<impl Iterator<Item = OpenFile>> {
     let fds = fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
-    Some(
-        fds.flatten()
-            .filter_map(|fd| {
-                let meta = fs::metadata(fd.path()).ok()?;
-                let ft = meta.file_type();
-                Some(OpenFile {
-                    dev: meta.dev(),
-                    ino: meta.ino(),
-                    rdev: (ft.is_char_device() || ft.is_block_device()).then(|| meta.rdev()),
-                    path: fs::read_link(fd.path()).ok(),
-                })
-            })
-            .collect(),
-    )
+    Some(fds.flatten().filter_map(|fd| {
+        let meta = fs::metadata(fd.path()).ok()?;
+        let ft = meta.file_type();
+        Some(OpenFile {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            rdev: (ft.is_char_device() || ft.is_block_device()).then(|| meta.rdev()),
+            path: None,
+        })
+    }))
 }
 
 /// The other name of the same device node. Linux has none.

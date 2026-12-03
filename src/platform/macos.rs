@@ -553,19 +553,19 @@ fn vnode_of(pid: c_int, fd: c_int) -> Option<OpenFile> {
 }
 
 /// The files process `pid` holds open: its vnode fds (`PROC_PIDLISTFDS`,
-/// `PROC_PIDFDVNODEPATHINFO`); `None` when its fds cannot be listed
-/// (another user's process, one gone). An fd that cannot be read is left
-/// out.
+/// `PROC_PIDFDVNODEPATHINFO`), each read as the iterator advances so a
+/// caller can stop at the first match; `None` when its fds cannot be
+/// listed (another user's process, one gone). An fd that cannot be read is
+/// left out.
 #[must_use]
-pub fn open_files(pid: u32) -> Option<Vec<OpenFile>> {
+pub fn open_files(pid: u32) -> Option<impl Iterator<Item = OpenFile>> {
     let pid = c_int::try_from(pid).ok()?;
     let vnode = u32::try_from(libc::PROX_FDTYPE_VNODE).ok()?;
     Some(
         fds(pid)?
             .into_iter()
-            .filter(|fd| fd.proc_fdtype == vnode)
-            .filter_map(|fd| vnode_of(pid, fd.proc_fd))
-            .collect(),
+            .filter(move |fd| fd.proc_fdtype == vnode)
+            .filter_map(move |fd| vnode_of(pid, fd.proc_fd)),
     )
 }
 
