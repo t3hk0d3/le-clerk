@@ -424,6 +424,18 @@ mod tests {
         assert_eq!(lookup_from_ancestors(chain), UsbLookup::NotUsb);
     }
 
+    /// A missing property comes back as a null reference: it must give
+    /// `None` without releasing null (`CFRelease(NULL)` aborts).
+    #[test]
+    fn a_null_cf_reference_is_none() {
+        assert!(CfObject::new(ptr::null()).is_none());
+    }
+
+    #[test]
+    fn the_null_io_object_is_none() {
+        assert!(IoObject::new(0).is_none());
+    }
+
     #[test]
     fn cf_string_round_trips() {
         let s = CfObject::string("cu.usbserial-1420 é").unwrap();
