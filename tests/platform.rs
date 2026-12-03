@@ -188,12 +188,15 @@ mod environ {
         }
     }
 
-    mod on_pid_1 {
+    mod on_a_reaped_child {
         use super::*;
 
         #[test]
         fn returns_none() {
-            assert_eq!(platform::environ(1), None);
+            let mut child = Command::new("true").spawn().unwrap();
+            let pid = child.id();
+            child.wait().unwrap();
+            assert_eq!(platform::environ(pid), None);
         }
     }
 }
